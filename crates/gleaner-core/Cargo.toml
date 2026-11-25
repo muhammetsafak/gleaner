@@ -1,0 +1,23 @@
+[package]
+name = "gleaner-core"
+description = "Gleaner core: config, paths, database, secrets and sanitization"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+ammonia.workspace = true
+chrono.workspace = true
+directories.workspace = true
+html2text.workspace = true
+keyring.workspace = true
+refinery.workspace = true
+rusqlite.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+toml.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
