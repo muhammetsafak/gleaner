@@ -1,0 +1,5 @@
+<form class="feedback" method="post" action="/items/{{ item.id }}/feedback" hx-post="/items/{{ item.id }}/feedback" hx-target="this" hx-swap="outerHTML" aria-label="Bu haberi değerlendir">
+  <input type="hidden" name="csrf_token" value="{{ csrf }}">
+  <button type="submit" id="fb-{{ item.id }}-up" class="fb-btn" name="rating" value="{% if item.up %}clear{% else %}up{% endif %}" aria-pressed="{{ item.up }}"><span aria-hidden="true">👍</span> Faydalı</button>
+  <button type="submit" id="fb-{{ item.id }}-down" class="fb-btn" name="rating" value="{% if item.down %}clear{% else %}down{% endif %}" aria-pressed="{{ item.down }}"><span aria-hidden="true">👎</span> Alakasız</button>
+</form>

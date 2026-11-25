@@ -1,0 +1,59 @@
+{% extends "base.html" %}
+
+{% block title %}Brifing{% endblock %}
+
+{% block content %}
+<section aria-labelledby="rss-heading">
+  <div class="section-head">
+    <h1 id="rss-heading">Günlük brifing</h1>
+    <p class="muted">{{ today }}</p>
+  </div>
+
+  {% if let Some(empty) = empty %}
+  <div class="empty" role="status">
+    {% match empty %}
+    {% when EmptyState::NoFeeds %}
+    <h2>Henüz takip ettiğin bir akış yok.</h2>
+    <p>Brifing, takip ettiğin RSS akışlarından gelen haberlerle dolar. <a href="/feeds">Akış ekle ya da OPML dosyası yükle</a>.</p>
+    {% when EmptyState::NoItems %}
+    <h2>Henüz haber gelmedi.</h2>
+    <p>Akışlar henüz çekilmedi ya da boş. İlk çekim birkaç dakika sürebilir; hata varsa <a href="/feeds">Akışlar</a> sayfasında görünür.</p>
+    {% when EmptyState::WaitingForScores %}
+    <h2>Haberler puanlanmayı bekliyor.</h2>
+    <p>Haberler geldi ama henüz değerlendirilmedi. Puanlama için yapılandırmada <code>feed_score</code> görevine bir AI provider'ı atanmış olmalı; sonra bir sonraki çevrimi bekle.</p>
+    {% when EmptyState::NothingImportant %}
+    <h2>Bugün önemli bir şey yok.</h2>
+    <p>Son {{ window_days }} günde {{ threshold }} puan eşiğini geçen haber yok.</p>
+    <p class="muted"><a href="/settings">İlgi profilini</a> genişletirsen daha fazla haber öne çıkar.</p>
+    {% endmatch %}
+  </div>
+  {% else %}
+  <p class="muted summary-line">{{ items.len() }} önemli haber · eşik {{ threshold }}/100 · son {{ window_days }} gün</p>
+  <ol class="items">
+    {% for item in items %}
+    <li>
+      <article class="item" id="item-{{ item.id }}" aria-labelledby="item-title-{{ item.id }}">
+        <div class="item-top">
+          <p class="score"><span class="visually-hidden">Önem puanı </span>{{ item.score }}</p>
+          <h2 id="item-title-{{ item.id }}" class="item-title">
+            {% if let Some(link) = item.link %}<a href="{{ link }}" target="_blank" rel="noopener noreferrer">{{ item.title }}<span class="visually-hidden"> (yeni sekmede açılır)</span></a>{% else %}{{ item.title }}{% endif %}
+          </h2>
+        </div>
+        {% if !item.source.is_empty() || !item.date.is_empty() %}
+        <p class="meta">{{ item.source }}{% if !item.source.is_empty() && !item.date.is_empty() %} · {% endif %}{% if !item.date.is_empty() %}<time datetime="{{ item.date }}">{{ item.date }}</time>{% endif %}</p>
+        {% endif %}
+        {% if !item.summary.is_empty() %}<p class="summary">{{ item.summary }}</p>{% endif %}
+        {% if !item.reason.is_empty() %}<p class="reason"><strong>Neden önemli:</strong> {{ item.reason }}</p>{% endif %}
+        {% include "feedback.html" %}
+      </article>
+    </li>
+    {% endfor %}
+  </ol>
+  {% endif %}
+</section>
+
+<section class="mail-section" id="mail" aria-labelledby="mail-heading">
+  <h2 id="mail-heading">Mail</h2>
+  <p class="muted">Mail özeti bu sürümde henüz yok; hazır olduğunda bu bölümde görünecek.</p>
+</section>
+{% endblock %}

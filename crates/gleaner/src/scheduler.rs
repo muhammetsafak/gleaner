@@ -1,15 +1,16 @@
 //! Background scheduler: runs named jobs on fixed intervals until shut down.
 //!
 //! Jobs run once immediately at start and then every `interval`. A failing or panicking job is
-//! logged and retried on its next tick; it never takes the scheduler down. Feed and mail
-//! cycles are registered by later phases.
+//! logged and retried on its next tick; it never takes the scheduler down. The feed cycle is
+//! registered by `gleaner serve` (see [`feed_cycle_job`]); the mail cycle by a later phase.
 
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
-use tokio::sync::watch;
+use gleaner_feeds::Pipeline;
+use tokio::sync::{Notify, watch};
 use tokio::task::JoinHandle;
 use tokio::time::{MissedTickBehavior, interval};
 
@@ -41,6 +42,38 @@ impl Job {
             run: Arc::new(move || Box::pin(run())),
         }
     }
+}
+
+/// The recurring feed job: fetch every feed, then score what is new.
+pub fn feed_cycle_job(pipeline: Arc<Pipeline>, interval: Duration) -> Job {
+    Job::new("feed_cycle", interval, move || {
+        let pipeline = Arc::clone(&pipeline);
+        async move {
+            let report = pipeline.run_cycle().await?;
+            if let Some(reason) = &report.score.aborted {
+                tracing::warn!(%reason, "feed scoring did not run");
+            }
+            Ok(())
+        }
+    })
+}
+
+/// Runs an extra feed cycle whenever `notify` fires (a feed was added in the web interface).
+/// Bursts collapse into one pending run. Abort the returned handle to stop it.
+pub fn refresh_on_notify(pipeline: Arc<Pipeline>, notify: Arc<Notify>) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        loop {
+            notify.notified().await;
+            match pipeline.run_cycle().await {
+                Ok(report) => {
+                    if let Some(reason) = &report.score.aborted {
+                        tracing::warn!(%reason, "feed scoring did not run");
+                    }
+                }
+                Err(error) => tracing::warn!(%error, "feed refresh failed"),
+            }
+        }
+    })
 }
 
 /// Collects jobs and starts them.
