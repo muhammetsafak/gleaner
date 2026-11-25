@@ -1,0 +1,16 @@
+# Standalone probe, deliberately outside the gleaner workspace (see `exclude` in the root
+# Cargo.toml) so its dependencies never touch the workspace Cargo.lock.
+[package]
+name = "o365-probe"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.98"
+publish = false
+description = "Checks whether an Office 365 tenant lets your own Entra app use IMAP via OAuth"
+
+[dependencies]
+base64 = "0.22"
+rustls = { version = "0.23", default-features = false, features = ["std", "tls12", "ring"] }
+rustls-platform-verifier = "0.7"
+serde_json = "1"
+ureq = { version = "3", default-features = false, features = ["rustls", "platform-verifier"] }

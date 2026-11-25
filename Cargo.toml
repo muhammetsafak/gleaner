@@ -7,6 +7,7 @@ members = [
     "crates/gleaner-mail",
     "crates/gleaner",
 ]
+exclude = ["tools/o365-probe"]
 
 [workspace.package]
 version = "0.1.0"
