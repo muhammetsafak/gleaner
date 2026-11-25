@@ -100,11 +100,6 @@ pub fn config_path_report(paths: &AppPaths) -> String {
     )
 }
 
-/// Error returned by commands whose implementation lands in a later phase.
-pub(crate) fn not_implemented(command: &str) -> anyhow::Error {
-    anyhow::anyhow!("`gleaner {command}` is not implemented yet")
-}
-
 fn init_tracing() {
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
     // A second initialization (for example in tests) is harmless, so the error is ignored.
@@ -153,12 +148,5 @@ mod tests {
         assert!(report.contains("config.toml"), "{report}");
         assert!(report.contains("gleaner.sqlite"), "{report}");
         assert_eq!(report.lines().count(), 4);
-    }
-
-    #[test]
-    fn not_implemented_error_names_the_command() {
-        let message = not_implemented("feeds list").to_string();
-        assert!(message.contains("gleaner feeds list"), "{message}");
-        assert!(message.contains("not implemented"), "{message}");
     }
 }

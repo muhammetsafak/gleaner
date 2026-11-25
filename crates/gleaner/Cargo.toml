@@ -5,6 +5,9 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
+# `gleaner-service` (Windows autostart launcher) is a second binary; `cargo run` keeps
+# defaulting to the CLI.
+default-run = "gleaner"
 
 [lib]
 name = "gleaner"
