@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<opml version="2.0">
+  <head>
+    <title>Gleaner sample subscriptions</title>
+  </head>
+  <body>
+    <outline text="Technology" title="Technology">
+      <outline type="rss" text="Tech Weekly" title="Tech Weekly"
+               xmlUrl="http://127.0.0.1:18080/feeds/tech.xml" htmlUrl="https://tech.example/"/>
+      <outline text="Security">
+        <outline type="rss" text="Security Notes"
+                 xmlUrl="http://127.0.0.1:18080/feeds/security.xml"/>
+      </outline>
+    </outline>
+    <outline type="rss" text="World Desk" xmlUrl="http://127.0.0.1:18080/feeds/world.xml"/>
+  </body>
+</opml>

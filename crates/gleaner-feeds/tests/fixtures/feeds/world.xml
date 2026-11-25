@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0">
+  <channel>
+    <title>World Desk</title>
+    <link>https://world.example/</link>
+    <description>Headlines from around the world</description>
+    <item>
+      <title>Celebrity spotted at airport</title>
+      <link>https://world.example/airport</link>
+      <guid isPermaLink="false">world-1</guid>
+      <description>Photos of a famous person boarding a flight.</description>
+    </item>
+    <item>
+      <title>Central bank holds interest rates</title>
+      <link>https://world.example/rates</link>
+      <guid isPermaLink="false">world-2</guid>
+      <description>The decision was widely expected.</description>
+    </item>
+  </channel>
+</rss>

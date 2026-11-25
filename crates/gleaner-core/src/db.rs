@@ -122,6 +122,26 @@ fn restrict_permissions(_path: &Path) -> Result<()> {
 mod tests {
     use super::*;
 
+    /// Number of embedded migrations, which is the version of a freshly opened database.
+    fn latest_version() -> u32 {
+        embedded::migrations::runner().get_migrations().len() as u32
+    }
+
+    /// An in-memory database migrated only up to `version`, so a rollback script can be
+    /// tested against the schema it was written for.
+    fn open_at_version(version: i32) -> Database {
+        let mut conn = Connection::open_in_memory().expect("open");
+        conn.execute_batch("PRAGMA foreign_keys = ON;")
+            .expect("pragma");
+        embedded::migrations::runner()
+            .set_target(refinery::Target::Version(version))
+            .run(&mut conn)
+            .expect("migrate");
+        Database {
+            conn: Arc::new(Mutex::new(conn)),
+        }
+    }
+
     fn table_exists(db: &Database, name: &str) -> bool {
         db.with_conn(|conn| {
             let count: i64 = conn.query_row(
@@ -140,13 +160,13 @@ mod tests {
         let path = tmp.path().join("gleaner.sqlite");
 
         let db = Database::open(&path).expect("open");
-        assert_eq!(db.schema_version().expect("version"), 1);
+        assert_eq!(db.schema_version().expect("version"), latest_version());
         assert!(table_exists(&db, "settings"));
         drop(db);
 
         // Reopening is idempotent and keeps data.
         let db = Database::open(&path).expect("reopen");
-        assert_eq!(db.schema_version().expect("version"), 1);
+        assert_eq!(db.schema_version().expect("version"), latest_version());
     }
 
     #[test]
@@ -166,7 +186,7 @@ mod tests {
 
     #[test]
     fn rollback_script_reverses_the_migration() {
-        let db = Database::open_in_memory().expect("open");
+        let db = open_at_version(1);
         let down = include_str!("../migrations-down/V1__core.down.sql");
 
         db.with_conn(|conn| Ok(conn.execute_batch(down)?))
@@ -174,6 +194,32 @@ mod tests {
 
         assert!(!table_exists(&db, "settings"));
         assert_eq!(db.schema_version().expect("version"), 0);
+    }
+
+    #[test]
+    fn feeds_rollback_script_reverses_the_migration() {
+        let db = open_at_version(2);
+        for table in ["feeds", "feed_items", "feed_feedback"] {
+            assert!(table_exists(&db, table), "{table}");
+        }
+        db.set_setting("feeds.interest_profile", "rust")
+            .expect("set");
+        db.set_setting("theme", "dark").expect("set");
+        let down = include_str!("../migrations-down/V2__feeds.down.sql");
+
+        db.with_conn(|conn| Ok(conn.execute_batch(down)?))
+            .expect("rollback");
+
+        for table in ["feeds", "feed_items", "feed_feedback"] {
+            assert!(!table_exists(&db, table), "{table}");
+        }
+        assert!(table_exists(&db, "settings"));
+        assert_eq!(db.get_setting("feeds.interest_profile").expect("get"), None);
+        assert_eq!(
+            db.get_setting("theme").expect("get").as_deref(),
+            Some("dark")
+        );
+        assert_eq!(db.schema_version().expect("version"), 1);
     }
 
     #[test]
