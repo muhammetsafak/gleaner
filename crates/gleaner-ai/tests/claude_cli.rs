@@ -422,9 +422,12 @@ async fn a_cmd_wrapper_works_and_its_whole_process_tree_dies_on_timeout() {
     assert!(ok.read("args.txt").contains("--safe-mode"));
 
     let hung = Fixture::new_cmd_wrapper("sleep", None);
+    // cmd.exe plus the fake can take well over a second to start on a busy machine, and the
+    // fake records its pid only once it runs. The timeout must outlast that start-up, or the
+    // tree is killed before there is a grandchild to check.
     let provider = hung
         .provider()
-        .with_policy(CallPolicy::new(Duration::from_millis(800), 0));
+        .with_policy(CallPolicy::new(Duration::from_secs(6), 0));
     let error = provider
         .complete(&Request::new(Task::Digest, "x"))
         .await

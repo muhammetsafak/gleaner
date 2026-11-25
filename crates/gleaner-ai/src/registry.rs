@@ -15,6 +15,8 @@ use gleaner_core::config::{AiConfig, ProviderConfig, ProviderKind};
 use crate::claude_api::ClaudeApiProvider;
 use crate::claude_cli::ClaudeCliProvider;
 use crate::fake::FakeProvider;
+use crate::ollama::OllamaProvider;
+use crate::openai::OpenAiProvider;
 use crate::provider::{AiError, AiProvider, Request, Response};
 use crate::task::Task;
 
@@ -47,8 +49,8 @@ impl Registry {
 
     /// Builds the registry from `[ai.providers.*]` and `[ai.tasks]`.
     ///
-    /// A provider that cannot be built (a missing model, an adapter that does not exist
-    /// yet) does not fail the whole registry: it is recorded as unavailable and reports its
+    /// A provider that cannot be built (a missing model, an unsafe base URL) does not fail
+    /// the whole registry: it is recorded as unavailable and reports its
     /// reason when a task routed to it runs. A task name that is not a known task is a
     /// config error, since it would otherwise silently route nothing.
     pub fn from_config(config: &AiConfig, secrets: &Secrets) -> Result<Self, AiError> {
@@ -140,14 +142,7 @@ fn build_provider(
         ProviderKind::ClaudeApi => Arc::new(ClaudeApiProvider::new(name, config, secrets.clone())?),
         ProviderKind::ClaudeCli => Arc::new(ClaudeCliProvider::new(name, config)?),
         ProviderKind::Fake => Arc::new(FakeProvider::new(name)),
-        ProviderKind::Openai | ProviderKind::Ollama => {
-            return Err(AiError::Config(format!(
-                "the {} adapter is not implemented yet",
-                match config.kind {
-                    ProviderKind::Openai => "openai",
-                    _ => "ollama",
-                }
-            )));
-        }
+        ProviderKind::Openai => Arc::new(OpenAiProvider::new(name, config, secrets.clone())?),
+        ProviderKind::Ollama => Arc::new(OllamaProvider::new(name, config)?),
     })
 }
