@@ -1,0 +1,18 @@
+# Single source of truth lives in a separate private repo (gleaner.ssot)
+.ssot/
+
+# Rust
+/target/
+**/*.rs.bk
+
+# Local runtime data and secrets
+*.sqlite
+*.sqlite-*
+.env
+.env.*
+
+# Editors / OS
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
