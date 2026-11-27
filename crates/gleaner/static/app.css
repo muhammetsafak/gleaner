@@ -786,3 +786,26 @@ tbody th {
     transition: none !important;
   }
 }
+
+/* Reply drafts */
+
+.draft-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+  margin: var(--space-2) 0 0;
+}
+
+.draft-row form,
+.draft-delete {
+  margin: 0;
+}
+
+.draft-delete {
+  margin-top: var(--space-5);
+}
+
+.draft-form textarea {
+  min-height: 14rem;
+}

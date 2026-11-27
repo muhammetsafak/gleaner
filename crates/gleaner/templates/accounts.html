@@ -43,6 +43,21 @@
   </form>
   <div id="test-result-{{ account.id }}" class="test-result" role="status" aria-live="polite">{% if let Some(test) = account.test %}{% include "account_test.html" %}{% endif %}</div>
 
+  <h3 id="writeback-title-{{ account.id }}">Etiket geri yazma</h3>
+  <p class="hint">Açıkken ayıklanan mailler, ayıklama sonucuna göre posta kutunda etiketlenir (Gmail'de <code>Gleaner/Urgent</code> gibi etiketler, diğer sunucularda anahtar sözcükler). Yalnız öncelik kategorisi yazılır, AI metni yazılmaz; mail okunmaz, taşınmaz, silinmez ve gönderilmez. Sunucu etiketi kabul etmiyorsa bu hesap atlanır. Varsayılan kapalıdır.</p>
+  <form method="post" action="/accounts/{{ account.id }}/writeback" class="writeback-form" aria-labelledby="writeback-title-{{ account.id }}">
+    <input type="hidden" name="csrf_token" value="{{ csrf }}">
+    {% if account.writeback %}
+    <input type="hidden" name="enabled" value="0">
+    <p><span class="status status-ok">Açık</span> Etiketler posta kutusuna yazılıyor.</p>
+    <button type="submit" class="btn">Geri yazmayı kapat<span class="visually-hidden">: {{ account.name }}</span></button>
+    {% else %}
+    <input type="hidden" name="enabled" value="1">
+    <p><span class="status status-wait">Kapalı</span> Posta kutusuna hiçbir şey yazılmıyor.</p>
+    <button type="submit" class="btn">Geri yazmayı aç<span class="visually-hidden">: {{ account.name }}</span></button>
+    {% endif %}
+  </form>
+
   <h3 id="rules-title-{{ account.id }}">AI izin kuralları</h3>
   {% if account.rules.is_empty() %}
   <p class="notice notice-error" role="status">Bu hesap için kural yok: mailleri hiçbir AI provider'ına gönderilmez. Mailin ayıklanması için aşağıdan bir izin kuralı ekle.</p>

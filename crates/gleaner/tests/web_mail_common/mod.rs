@@ -52,6 +52,7 @@ impl MailHarness {
         registry.route(Task::MailClassify, "fake").expect("route");
         registry.route(Task::MailSummarize, "fake").expect("route");
         registry.route(Task::Digest, "fake").expect("route");
+        registry.route(Task::MailDraft, "fake").expect("route");
         let pipeline = Arc::new(Pipeline::with_connector(
             db.clone(),
             Arc::new(registry),

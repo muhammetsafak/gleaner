@@ -76,6 +76,8 @@ pub struct AccountView {
     pub last_error: Option<String>,
     pub messages: u32,
     pub rules: Vec<RuleView>,
+    /// Label write-back (the triage category as a label or keyword in the mailbox) is on.
+    pub writeback: bool,
     pub form: RuleForm,
     pub test: Option<TestOutcome>,
 }
@@ -175,7 +177,8 @@ async fn build_page(state: &AppState, extras: PageExtras) -> Result<AccountsPage
             for account in mail.mail_store().list_accounts()? {
                 let messages = mail.mail_store().count_messages(account.id)?;
                 let rules = mail.policy().list_rules(Some(account.id))?;
-                rows.push((account, messages, rules));
+                let writeback = mail.pipeline().writeback_store().is_enabled(account.id)?;
+                rows.push((account, messages, rules, writeback));
             }
             Ok(rows)
         })
@@ -183,7 +186,7 @@ async fn build_page(state: &AppState, extras: PageExtras) -> Result<AccountsPage
 
     let accounts = loaded
         .into_iter()
-        .map(|(account, messages, rules)| {
+        .map(|(account, messages, rules, writeback)| {
             let rules: Vec<RuleView> = rules.into_iter().map(RuleView::from_rule).collect();
             let mut form = match extras
                 .edit_rule
@@ -215,6 +218,7 @@ async fn build_page(state: &AppState, extras: PageExtras) -> Result<AccountsPage
                 last_error: account.last_error.clone(),
                 messages,
                 rules,
+                writeback,
                 form,
                 test,
             }
@@ -245,6 +249,14 @@ fn notice_for(key: &str) -> Option<Notice> {
         "rule_deleted" => Some(Notice {
             kind: NoticeKind::Success,
             text: "Kural silindi. Bu hesabın kayıtlı mailleri kalan kurallara göre yeniden değerlendirildi.",
+        }),
+        "writeback_on" => Some(Notice {
+            kind: NoticeKind::Success,
+            text: "Etiket geri yazma açıldı. Bir sonraki eşitlemeden başlayarak ayıklanan mailler posta kutusunda etiketlenir.",
+        }),
+        "writeback_off" => Some(Notice {
+            kind: NoticeKind::Success,
+            text: "Etiket geri yazma kapatıldı. Posta kutusuna artık hiçbir şey yazılmaz; daha önce yazılan etiketler yerinde kalır.",
         }),
         _ => None,
     }
@@ -447,6 +459,56 @@ pub async fn save_rule(
         }
         Err(other) => Err(other.into()),
     }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct WritebackForm {
+    /// The state to set: `1` (on) or `0` (off). A target state, not a toggle, so a repeated
+    /// submit cannot flip it back.
+    enabled: String,
+}
+
+/// Turns label write-back on or off for one account. Off is the default. This only records the
+/// choice; the marks themselves are written by the mail cycle.
+pub async fn set_writeback(
+    State(state): State<AppState>,
+    Path(account_id): Path<i64>,
+    Form(form): Form<WritebackForm>,
+) -> Result<Response, AppError> {
+    let mail = state.mail().ok_or(AppError::NotFound)?;
+    let enabled = match form.enabled.as_str() {
+        "1" => true,
+        "0" => false,
+        _ => {
+            return Ok(super::error_page(
+                StatusCode::BAD_REQUEST,
+                "Geçersiz istek",
+                "Geri yazma durumu 1 ya da 0 olmalı.",
+            ));
+        }
+    };
+    let found = mail
+        .blocking(move |mail| {
+            if mail.mail_store().get_account(account_id)?.is_none() {
+                return Ok(false);
+            }
+            mail.pipeline()
+                .writeback_store()
+                .set_enabled(account_id, enabled)?;
+            Ok(true)
+        })
+        .await?;
+    if !found {
+        return Err(AppError::NotFound);
+    }
+    let key = if enabled {
+        "writeback_on"
+    } else {
+        "writeback_off"
+    };
+    Ok(see_other(&format!(
+        "/accounts?notice={key}#account-{account_id}"
+    )))
 }
 
 pub async fn delete_rule(

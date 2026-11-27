@@ -1,5 +1,5 @@
-//! Local web interface: the brief, today's mail, the feed list, the mail accounts and the
-//! settings, served on `127.0.0.1`.
+//! Local web interface: the brief, today's mail with its reply drafts, the feed list, the mail
+//! accounts and the settings, served on `127.0.0.1`.
 //!
 //! The server binds loopback only (see `cli::serve`). [`security::guard`] wraps every route:
 //! Host header check against DNS rebinding, Origin check and a CSRF token on every POST, plus
@@ -7,10 +7,12 @@
 //! text in the database and is escaped again when rendered; mail is stored as plain text and
 //! rendered escaped, so no mail markup, script or remote image ever reaches a page. Nothing on
 //! these pages is acted on automatically: AI output (scores, summaries, reasons) is only
-//! displayed.
+//! displayed; the only thing a reply draft can end up in is the mailbox's Drafts folder, and
+//! nothing here sends mail.
 
 pub mod accounts;
 pub mod brief;
+pub mod drafts;
 pub mod feeds;
 pub mod mail;
 pub mod security;
@@ -142,8 +144,13 @@ pub fn router(state: AppState) -> Router {
         .route("/items/{id}/feedback", post(brief::feedback))
         .route("/today", get(mail::today))
         .route("/mail/{id}", get(mail::preview))
+        .route("/mail/{id}/draft", post(drafts::generate))
+        .route("/drafts/{id}", get(drafts::page).post(drafts::update))
+        .route("/drafts/{id}/save", post(drafts::save))
+        .route("/drafts/{id}/delete", post(drafts::delete))
         .route("/accounts", get(accounts::page))
         .route("/accounts/{id}/test", post(accounts::test_connection))
+        .route("/accounts/{id}/writeback", post(accounts::set_writeback))
         .route("/accounts/{id}/rules", post(accounts::save_rule))
         .route(
             "/accounts/{id}/rules/{rule_id}/delete",

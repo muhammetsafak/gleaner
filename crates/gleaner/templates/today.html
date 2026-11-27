@@ -57,6 +57,15 @@
       {% for item in group.items %}
       <li>
         {% include "mail_item.html" %}
+        <div class="draft-row">
+          {% for draft in item.drafts %}
+          <a class="btn btn-small" href="/drafts/{{ draft.id }}">{% if draft.saved %}Kaydedilen taslağı aç{% else %}Taslağı düzenle{% endif %}<span class="visually-hidden"> ({{ draft.updated }}): {{ item.subject }}</span></a>
+          {% endfor %}
+          <form method="post" action="/mail/{{ item.id }}/draft">
+            <input type="hidden" name="csrf_token" value="{{ csrf }}">
+            <button type="submit" class="btn btn-small">{% if item.drafts.is_empty() %}Taslak üret{% else %}Yeni taslak üret{% endif %}<span class="visually-hidden">: {{ item.subject }}</span></button>
+          </form>
+        </div>
       </li>
       {% endfor %}
     </ol>

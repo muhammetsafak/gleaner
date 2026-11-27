@@ -20,6 +20,7 @@ use gleaner_mail::{
     StoredMessage, TriageStatus, TriageStore, TriagedMessage,
 };
 
+use super::drafts::{self, DraftLink};
 use super::{AppError, AppState, datetime_part, render};
 
 /// How far back "Bugün" looks.
@@ -64,6 +65,11 @@ impl MailWeb {
                 providers,
             }),
         }
+    }
+
+    /// The pipeline itself, for the pages that run its async operations (reply drafts).
+    pub(super) fn pipeline(&self) -> &Arc<Pipeline> {
+        &self.inner.pipeline
     }
 
     pub(super) fn mail_store(&self) -> &MailStore {
@@ -133,6 +139,8 @@ pub struct MailItemView {
     pub providers: String,
     pub category_key: &'static str,
     pub category_label: &'static str,
+    /// Reply drafts written for this mail, newest first. Filled in for "Bugün" only.
+    pub drafts: Vec<DraftLink>,
 }
 
 /// The mails of one priority within one account.
@@ -260,6 +268,7 @@ fn item_view(entry: &TriagedMessage) -> MailItemView {
         providers: triage.providers().collect::<Vec<_>>().join(", "),
         category_key: triage.category.as_str(),
         category_label: category_label(triage.category),
+        drafts: Vec::new(),
     }
 }
 
@@ -553,14 +562,26 @@ pub(super) async fn section(state: &AppState) -> MailSection {
 #[template(path = "today.html")]
 struct TodayPage {
     active: &'static str,
+    csrf: String,
     data: TodayData,
     window_hours: i64,
 }
 
 pub async fn today(State(state): State<AppState>) -> Result<Response, AppError> {
-    let data = today_data(&state).await?;
+    let mut data = today_data(&state).await?;
+    // Mails listed here are never blocked from AI, so each row may offer a reply draft; the
+    // drafts written earlier are linked from the row.
+    if let Some(mail) = state.mail() {
+        data = mail
+            .blocking(move |mail| {
+                drafts::attach_links(mail, &mut data)?;
+                Ok(data)
+            })
+            .await?;
+    }
     let page = TodayPage {
         active: "today",
+        csrf: state.csrf_token().to_owned(),
         data,
         window_hours: WINDOW_HOURS,
     };
