@@ -53,7 +53,50 @@
 </section>
 
 <section class="mail-section" id="mail" aria-labelledby="mail-heading">
-  <h2 id="mail-heading">Mail</h2>
-  <p class="muted">Mail özeti bu sürümde henüz yok; hazır olduğunda bu bölümde görünecek.</p>
+  <div class="section-head">
+    <h2 id="mail-heading">Mail</h2>
+    {% if mail.available && mail.data.status != MailStatus::NoAccounts %}<p><a href="/today">Bugünkü maillerin tamamı</a></p>{% endif %}
+  </div>
+
+  {% if !mail.available %}
+  <p class="notice notice-error" role="status">Mail özeti şu an okunamadı. Ayrıntı Gleaner günlüğünde.</p>
+  {% else if mail.data.status == MailStatus::NoAccounts %}
+  <div class="empty" role="status">
+    <h3>Henüz bağlı bir mail hesabı yok.</h3>
+    <p>Mail hesabını terminalden ekle: <code>gleaner accounts add</code>. Hesaplar <a href="/accounts">Hesaplar</a> sayfasında görünür; hangi AI'ın hangi maili görebileceğini orada belirlersin.</p>
+  </div>
+  {% else %}
+  {% if mail.data.failing_accounts > 0 %}
+  <p class="notice notice-error" role="status">{{ mail.data.failing_accounts }} hesap son eşitlemede hata verdi. <a href="/accounts">Hesaplar</a> sayfasında ayrıntı var.</p>
+  {% endif %}
+
+  {% if let Some(digest) = mail.data.digest %}
+  <div class="digest" aria-label="Günlük mail özeti">
+    <p class="meta">Günlük özet · <time datetime="{{ digest.day }}">{{ digest.day }}</time>{% if !digest.is_today %} (bugün için özet henüz üretilmedi){% endif %}</p>
+    {% for section in digest.sections %}
+    <div class="card digest-section">
+      {% if digest.sections.len() > 1 %}<h3>{{ section.provider }}</h3>{% endif %}
+      <p class="summary">{{ section.overview }}</p>
+    </div>
+    {% endfor %}
+  </div>
+  {% endif %}
+
+  <p class="muted summary-line">Son {{ window_hours }} saat: {{ mail.data.totals.urgent }} acil · {{ mail.data.totals.today }} bugün yapılacak · {{ mail.data.totals.info }} bilgi{% if mail.data.totals.blocked > 0 %} · {{ mail.data.totals.blocked }} mail AI'ya gönderilmedi (kural){% endif %}{% if mail.data.totals.waiting > 0 %} · {{ mail.data.totals.waiting }} mail ayıklanmayı bekliyor{% endif %}</p>
+
+  {% if mail.top.is_empty() %}
+  {% if mail.data.digest.is_none() %}
+  <p class="muted">Acil ya da bugün ilgilenmen gereken bir mail yok.</p>
+  {% endif %}
+  {% else %}
+  <ol class="items">
+    {% for item in mail.top %}
+    <li>
+      {% include "mail_item.html" %}
+    </li>
+    {% endfor %}
+  </ol>
+  {% endif %}
+  {% endif %}
 </section>
 {% endblock %}

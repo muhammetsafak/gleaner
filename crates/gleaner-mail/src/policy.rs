@@ -108,6 +108,23 @@ impl PolicyStore {
     ///
     /// Messages already stored for the account get their `ai_blocked` flag recomputed.
     pub fn upsert_rule(&self, rule: &NewRule) -> Result<PolicyRule> {
+        self.write_rule(None, rule)?
+            .ok_or_else(|| Error::InvalidRule("rule could not be written".to_owned()))
+    }
+
+    /// Edits the rule `rule_id` into `rule` in one transaction: the rule ends up with the new
+    /// scope and providers and the old scope is gone. When another rule already has the new
+    /// scope, that rule takes the providers and `rule_id` is removed (a scope is unique).
+    ///
+    /// Returns `None` when `rule_id` does not exist or belongs to another account than
+    /// `rule.account_id`; nothing is changed then. Messages of the account get their
+    /// `ai_blocked` flag recomputed.
+    pub fn replace_rule(&self, rule_id: i64, rule: &NewRule) -> Result<Option<PolicyRule>> {
+        self.write_rule(Some(rule_id), rule)
+    }
+
+    /// `None` only when `replacing` names a rule that is not an existing rule of the account.
+    fn write_rule(&self, replacing: Option<i64>, rule: &NewRule) -> Result<Option<PolicyRule>> {
         let sender = normalize_sender_pattern(rule.sender_pattern.as_deref())?;
         let folder = normalize_folder_pattern(rule.folder_pattern.as_deref())?;
         let providers = normalize_providers(&rule.providers)?;
@@ -118,6 +135,18 @@ impl PolicyStore {
             let tx = conn.transaction()?;
             if !account_exists(&tx, rule.account_id)? {
                 return Err(Error::AccountNotFound(rule.account_id));
+            }
+            if let Some(old_id) = replacing {
+                let owner: Option<i64> = tx
+                    .query_row(
+                        "SELECT account_id FROM mail_policy_rules WHERE id = ?1",
+                        [old_id],
+                        |row| row.get(0),
+                    )
+                    .optional()?;
+                if owner != Some(rule.account_id) {
+                    return Ok(None);
+                }
             }
             let existing: Option<i64> = tx
                 .query_row(
@@ -133,8 +162,10 @@ impl PolicyStore {
                     |row| row.get(0),
                 )
                 .optional()?;
-            let id = match existing {
-                Some(id) => {
+            // Editing keeps the edited rule's id when the new scope is free; the edited rule is
+            // updated in place instead of being deleted and re-created.
+            let id = match (existing, replacing) {
+                (Some(id), _) => {
                     tx.execute(
                         "UPDATE mail_policy_rules
                              SET providers = ?1, updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
@@ -143,7 +174,17 @@ impl PolicyStore {
                     )?;
                     id
                 }
-                None => {
+                (None, Some(old_id)) => {
+                    tx.execute(
+                        "UPDATE mail_policy_rules
+                             SET sender_pattern = ?1, folder_pattern = ?2, providers = ?3,
+                                 updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
+                             WHERE id = ?4",
+                        params![sender, folder, providers_json, old_id],
+                    )?;
+                    old_id
+                }
+                (None, None) => {
                     tx.execute(
                         "INSERT INTO mail_policy_rules
                                  (account_id, sender_pattern, folder_pattern, providers)
@@ -153,15 +194,18 @@ impl PolicyStore {
                     tx.last_insert_rowid()
                 }
             };
+            if let Some(old_id) = replacing.filter(|old_id| *old_id != id) {
+                tx.execute("DELETE FROM mail_policy_rules WHERE id = ?1", [old_id])?;
+            }
             refresh_ai_blocked(&tx, rule.account_id)?;
             tx.commit()?;
-            Ok(PolicyRule {
+            Ok(Some(PolicyRule {
                 id,
                 account_id: rule.account_id,
                 sender_pattern: sender,
                 folder_pattern: folder,
                 providers,
-            })
+            }))
         })
     }
 
@@ -516,6 +560,89 @@ mod tests {
         let store = MailStore::new(db.clone());
         let account = store.insert_account(&sample()).expect("account");
         (PolicyStore::new(db), account.id)
+    }
+
+    #[test]
+    fn editing_a_rule_moves_its_scope_and_leaves_no_old_rule() {
+        let (policy, account) = setup();
+        let old = policy
+            .upsert_rule(&NewRule::for_account(account, vec!["claude".to_owned()]))
+            .unwrap();
+
+        let edited = policy
+            .replace_rule(
+                old.id,
+                &NewRule {
+                    account_id: account,
+                    sender_pattern: None,
+                    folder_pattern: Some("INBOX".to_owned()),
+                    providers: vec!["claude".to_owned()],
+                },
+            )
+            .unwrap()
+            .expect("rule exists");
+
+        assert_eq!(edited.id, old.id, "edited in place");
+        let rules = policy.list_rules(Some(account)).unwrap();
+        assert_eq!(rules.len(), 1, "the account-wide rule is gone");
+        assert_eq!(rules[0].folder_pattern.as_deref(), Some("INBOX"));
+        assert!(
+            !policy
+                .evaluate(account, "a@x.org", "Secret")
+                .unwrap()
+                .is_allowed()
+        );
+        assert!(
+            policy
+                .evaluate(account, "a@x.org", "INBOX")
+                .unwrap()
+                .is_allowed()
+        );
+    }
+
+    #[test]
+    fn editing_into_an_occupied_scope_merges_and_removes_the_edited_rule() {
+        let (policy, account) = setup();
+        let wide = policy
+            .upsert_rule(&NewRule::for_account(account, vec!["a".to_owned()]))
+            .unwrap();
+        let narrow = policy
+            .upsert_rule(&NewRule {
+                account_id: account,
+                sender_pattern: Some("@x.org".to_owned()),
+                folder_pattern: None,
+                providers: vec!["b".to_owned()],
+            })
+            .unwrap();
+
+        let result = policy
+            .replace_rule(
+                narrow.id,
+                &NewRule::for_account(account, vec!["c".to_owned()]),
+            )
+            .unwrap()
+            .expect("rule exists");
+
+        assert_eq!(result.id, wide.id);
+        let rules = policy.list_rules(Some(account)).unwrap();
+        assert_eq!(rules.len(), 1);
+        assert_eq!(rules[0].providers, vec!["c"]);
+    }
+
+    #[test]
+    fn replacing_a_missing_or_foreign_rule_changes_nothing() {
+        let (policy, account) = setup();
+        let rule = policy
+            .upsert_rule(&NewRule::for_account(account, vec!["a".to_owned()]))
+            .unwrap();
+        let other = NewRule {
+            account_id: account,
+            sender_pattern: Some("@y.org".to_owned()),
+            folder_pattern: None,
+            providers: vec![],
+        };
+        assert!(policy.replace_rule(9999, &other).unwrap().is_none());
+        assert_eq!(policy.list_rules(Some(account)).unwrap(), vec![rule]);
     }
 
     #[test]

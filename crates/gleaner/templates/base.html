@@ -17,7 +17,9 @@
       <nav aria-label="Ana menü">
         <ul class="nav-list">
           <li><a href="/"{% if active == "brief" %} aria-current="page"{% endif %}>Brifing</a></li>
+          <li><a href="/today"{% if active == "today" %} aria-current="page"{% endif %}>Bugün</a></li>
           <li><a href="/feeds"{% if active == "feeds" %} aria-current="page"{% endif %}>Akışlar</a></li>
+          <li><a href="/accounts"{% if active == "accounts" %} aria-current="page"{% endif %}>Hesaplar</a></li>
           <li><a href="/settings"{% if active == "settings" %} aria-current="page"{% endif %}>Ayarlar</a></li>
         </ul>
       </nav>

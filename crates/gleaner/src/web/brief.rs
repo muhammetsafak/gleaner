@@ -1,6 +1,5 @@
-//! The brief page: important RSS items with summary, reason, source link and 👍/👎.
-//!
-//! The mail section is a placeholder that a later phase fills.
+//! The brief page: important RSS items with summary, reason, source link and 👍/👎, and the
+//! day's mail summary (see [`super::mail`]).
 
 use askama::Template;
 use axum::Form;
@@ -12,6 +11,7 @@ use gleaner_feeds::store::BRIEF_WINDOW_DAYS;
 use gleaner_feeds::{BriefItem, Rating};
 use serde::Deserialize;
 
+use super::mail::{self, MailSection, MailStatus, WINDOW_HOURS};
 use super::{AppError, AppState, date_part, render, safe_link, see_other};
 
 /// Why the brief has nothing to show, and what the reader can do about it.
@@ -82,6 +82,8 @@ struct BriefPage {
     empty: Option<EmptyState>,
     threshold: u8,
     window_days: i64,
+    mail: MailSection,
+    window_hours: i64,
 }
 
 #[derive(Template)]
@@ -145,6 +147,8 @@ pub async fn page(State(state): State<AppState>) -> Result<Response, AppError> {
         empty,
         threshold,
         window_days: BRIEF_WINDOW_DAYS,
+        mail: mail::section(&state).await,
+        window_hours: WINDOW_HOURS,
     };
     Ok(render(&page)?.into_response())
 }

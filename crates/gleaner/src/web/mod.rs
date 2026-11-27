@@ -1,13 +1,18 @@
-//! Local web interface: the brief, the feed list and the settings, served on `127.0.0.1`.
+//! Local web interface: the brief, today's mail, the feed list, the mail accounts and the
+//! settings, served on `127.0.0.1`.
 //!
 //! The server binds loopback only (see `cli::serve`). [`security::guard`] wraps every route:
 //! Host header check against DNS rebinding, Origin check and a CSRF token on every POST, plus
 //! the security headers. Pages are askama templates (escaped by default); feed text is plain
-//! text in the database and is escaped again when rendered. Nothing on these pages is acted
-//! on automatically: AI output (scores, summaries, reasons) is only displayed.
+//! text in the database and is escaped again when rendered; mail is stored as plain text and
+//! rendered escaped, so no mail markup, script or remote image ever reaches a page. Nothing on
+//! these pages is acted on automatically: AI output (scores, summaries, reasons) is only
+//! displayed.
 
+pub mod accounts;
 pub mod brief;
 pub mod feeds;
+pub mod mail;
 pub mod security;
 pub mod settings;
 
@@ -25,6 +30,8 @@ use gleaner_core::config::FeedsConfig;
 use gleaner_feeds::Store;
 use gleaner_feeds::opml::MAX_OPML_BYTES;
 use tokio::sync::Notify;
+
+pub use mail::MailWeb;
 
 /// The stylesheet.
 const APP_CSS: &str = include_str!("../../static/app.css");
@@ -49,6 +56,7 @@ struct Inner {
     port: u16,
     csrf: String,
     refresh: Option<Arc<Notify>>,
+    mail: Option<MailWeb>,
 }
 
 impl AppState {
@@ -61,6 +69,23 @@ impl AppState {
                 port,
                 csrf: security::generate_token(),
                 refresh: None,
+                mail: None,
+            }),
+        }
+    }
+
+    /// Gives the mail pages (today, accounts, preview and the brief's mail section) their
+    /// data. Without it they behave as if no mail account existed.
+    pub fn with_mail(self, mail: MailWeb) -> Self {
+        let inner = &*self.inner;
+        Self {
+            inner: Arc::new(Inner {
+                store: inner.store.clone(),
+                feeds: inner.feeds.clone(),
+                port: inner.port,
+                csrf: inner.csrf.clone(),
+                refresh: inner.refresh.clone(),
+                mail: Some(mail),
             }),
         }
     }
@@ -76,6 +101,7 @@ impl AppState {
                 port: inner.port,
                 csrf: inner.csrf.clone(),
                 refresh: Some(notify),
+                mail: inner.mail.clone(),
             }),
         }
     }
@@ -86,6 +112,11 @@ impl AppState {
 
     pub fn feeds_config(&self) -> &FeedsConfig {
         &self.inner.feeds
+    }
+
+    /// The mail side, when `gleaner serve` (or a test) wired it in.
+    pub fn mail(&self) -> Option<&MailWeb> {
+        self.inner.mail.as_ref()
     }
 
     pub fn port(&self) -> u16 {
@@ -109,6 +140,15 @@ pub fn router(state: AppState) -> Router {
     Router::new()
         .route("/", get(brief::page))
         .route("/items/{id}/feedback", post(brief::feedback))
+        .route("/today", get(mail::today))
+        .route("/mail/{id}", get(mail::preview))
+        .route("/accounts", get(accounts::page))
+        .route("/accounts/{id}/test", post(accounts::test_connection))
+        .route("/accounts/{id}/rules", post(accounts::save_rule))
+        .route(
+            "/accounts/{id}/rules/{rule_id}/delete",
+            post(accounts::delete_rule),
+        )
         .route("/feeds", get(feeds::page).post(feeds::add))
         .route(
             "/feeds/opml",
@@ -173,6 +213,15 @@ impl From<gleaner_feeds::Error> for AppError {
             gleaner_feeds::Error::ItemNotFound(_) | gleaner_feeds::Error::FeedNotFound(_) => {
                 Self::NotFound
             }
+            other => Self::internal(other),
+        }
+    }
+}
+
+impl From<gleaner_mail::Error> for AppError {
+    fn from(error: gleaner_mail::Error) -> Self {
+        match error {
+            gleaner_mail::Error::AccountNotFound(_) => Self::NotFound,
             other => Self::internal(other),
         }
     }

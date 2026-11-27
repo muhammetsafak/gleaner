@@ -1,0 +1,116 @@
+{% extends "base.html" %}
+
+{% block title %}Hesaplar{% endblock %}
+
+{% block content %}
+<h1>Hesaplar</h1>
+
+{% if let Some(notice) = notice %}
+{% match notice.kind %}
+{% when NoticeKind::Success %}
+<p class="notice notice-success" role="status">{{ notice.text }}</p>
+{% when NoticeKind::Error %}
+<p class="notice notice-error" role="alert">{{ notice.text }}</p>
+{% endmatch %}
+{% endif %}
+
+<p class="muted">Hesaplar terminalden eklenir ve kaldırılır (<code>gleaner accounts add</code>, <code>gleaner accounts remove</code>); parola işletim sistemi anahtarlığında durur. Burada bağlantıyı deneyebilir ve hangi AI provider'ının hangi maili görebileceğini belirleyebilirsin.</p>
+
+{% if accounts.is_empty() %}
+<div class="empty" role="status">
+  <h2>Henüz mail hesabı yok.</h2>
+  <p>Bir hesap eklemek için terminalde <code>gleaner accounts add</code> komutunu çalıştır; sonra bu sayfada görünür.</p>
+</div>
+{% else %}
+{% for account in accounts %}
+<section class="card account-card" id="account-{{ account.id }}" aria-labelledby="account-title-{{ account.id }}">
+  <h2 id="account-title-{{ account.id }}">{{ account.name }}{% if !account.enabled %} <span class="count">(kapalı)</span>{% endif %}</h2>
+  <dl class="facts">
+    <div><dt>Adres</dt><dd>{{ account.email }}</dd></div>
+    <div><dt>Sunucu</dt><dd>{{ account.server }} · {{ account.security }}</dd></div>
+    <div><dt>Giriş</dt><dd>{{ account.auth }}</dd></div>
+    <div><dt>Klasörler</dt><dd>{{ account.folders }}</dd></div>
+    <div><dt>Saklanan mail</dt><dd>{{ account.messages }}</dd></div>
+    <div><dt>Son eşitleme</dt><dd>{% if let Some(at) = account.last_sync %}{{ at }}{% else %}Henüz eşitlenmedi{% endif %}</dd></div>
+  </dl>
+  {% if let Some(error) = account.last_error %}
+  <p class="notice notice-error" role="status">Son eşitleme başarısız: {{ error }}</p>
+  {% endif %}
+
+  <form method="post" action="/accounts/{{ account.id }}/test" class="test-form" hx-post="/accounts/{{ account.id }}/test" hx-target="#test-result-{{ account.id }}" hx-swap="innerHTML" hx-disabled-elt="find button">
+    <input type="hidden" name="csrf_token" value="{{ csrf }}">
+    <button type="submit" class="btn">Bağlantıyı dene<span class="visually-hidden">: {{ account.name }}</span></button>
+  </form>
+  <div id="test-result-{{ account.id }}" class="test-result" role="status" aria-live="polite">{% if let Some(test) = account.test %}{% include "account_test.html" %}{% endif %}</div>
+
+  <h3 id="rules-title-{{ account.id }}">AI izin kuralları</h3>
+  {% if account.rules.is_empty() %}
+  <p class="notice notice-error" role="status">Bu hesap için kural yok: mailleri hiçbir AI provider'ına gönderilmez. Mailin ayıklanması için aşağıdan bir izin kuralı ekle.</p>
+  {% else %}
+  <p class="hint">Mail, eşleşen kuralların izin verdiği provider'lara gönderilir. Daha dar bir kural (gönderen ya da klasör belirten) hesap geneli kuralın önüne geçer; provider listesi boş bir kural eşleştiği mailleri tamamen engeller.</p>
+  <div class="table-scroll" role="region" aria-label="{{ account.name }} izin kuralları" tabindex="0">
+    <table>
+      <thead>
+        <tr>
+          <th scope="col">Gönderen</th>
+          <th scope="col">Klasör</th>
+          <th scope="col">İzin verilen provider'lar</th>
+          <th scope="col"><span class="visually-hidden">İşlem</span></th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for rule in account.rules %}
+        <tr>
+          <td class="rule-scope">{% if let Some(sender) = rule.sender %}<code>{{ sender }}</code>{% else %}<span class="muted">Hepsi</span>{% endif %}</td>
+          <td class="rule-scope">{% if let Some(folder) = rule.folder %}<code>{{ folder }}</code>{% else %}<span class="muted">Hepsi</span>{% endif %}</td>
+          <td>{% if rule.providers.is_empty() %}<span class="status status-bad">Hiçbiri: AI'ya gönderilmez</span>{% else %}{% for provider in rule.providers %}<code>{{ provider }}</code> {% endfor %}{% endif %}</td>
+          <td class="actions">
+            <div class="actions-row">
+            <a class="btn btn-small" href="/accounts?edit={{ rule.id }}#rule-form-{{ account.id }}">Düzenle<span class="visually-hidden">: kural {{ rule.id }}</span></a>
+            <form method="post" action="/accounts/{{ account.id }}/rules/{{ rule.id }}/delete" hx-boost="true" hx-confirm="Bu kural silinsin mi? Kapsadığı mailler başka bir kural izin vermedikçe AI'ya gönderilmez.">
+              <input type="hidden" name="csrf_token" value="{{ csrf }}">
+              <button type="submit" class="btn btn-danger btn-small">Sil<span class="visually-hidden">: kural {{ rule.id }}</span></button>
+            </form>
+            </div>
+          </td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% endif %}
+
+  <form method="post" action="/accounts/{{ account.id }}/rules" class="stack rule-form" id="rule-form-{{ account.id }}" aria-labelledby="rule-form-title-{{ account.id }}">
+    <h4 id="rule-form-title-{{ account.id }}">{% if account.form.rule_id.is_some() %}Kuralı düzenle{% else %}Kural ekle{% endif %}</h4>
+    <input type="hidden" name="csrf_token" value="{{ csrf }}">
+    {% if let Some(rule_id) = account.form.rule_id %}<input type="hidden" name="rule_id" value="{{ rule_id }}">{% endif %}
+    {% if let Some(error) = account.form.error %}
+    <p class="notice notice-error" role="alert">{{ error }}</p>
+    {% endif %}
+    <div class="field">
+      <label for="sender-{{ account.id }}">Gönderen deseni <span class="optional">(isteğe bağlı)</span></label>
+      <input id="sender-{{ account.id }}" name="sender" type="text" maxlength="254" autocomplete="off" spellcheck="false" placeholder="@sirket.com ya da kisi@ornek.com" value="{{ account.form.sender }}" aria-describedby="sender-hint-{{ account.id }}">
+      <p id="sender-hint-{{ account.id }}" class="hint">Boş bırakırsan tüm göndericiler. <code>@alan.adi</code> o alandaki herkesi, <code>*</code> herhangi bir diziyi eşler.</p>
+    </div>
+    <div class="field">
+      <label for="folder-{{ account.id }}">Klasör deseni <span class="optional">(isteğe bağlı)</span></label>
+      <input id="folder-{{ account.id }}" name="folder" type="text" maxlength="255" autocomplete="off" spellcheck="false" placeholder="INBOX" value="{{ account.form.folder }}" aria-describedby="folder-hint-{{ account.id }}">
+      <p id="folder-hint-{{ account.id }}" class="hint">Boş bırakırsan tüm klasörler. Aynı kapsamda zaten bir kural varsa değiştirilir. Düzenlerken kapsamı değiştirirsen kural yeni kapsama taşınır, eskisi kalmaz.</p>
+    </div>
+    <fieldset class="field choices">
+      <legend>İzin verilen provider'lar</legend>
+      {% if account.form.choices.is_empty() %}
+      <p class="hint">Yapılandırma dosyasında tanımlı AI provider'ı yok (<code>[ai.providers]</code>). Bu durumda yalnız engel kuralı eklenebilir.</p>
+      {% else %}
+      {% for choice in account.form.choices %}
+      <label class="check"><input type="checkbox" name="provider" value="{{ choice.name }}"{% if choice.checked %} checked{% endif %}> <span>{{ choice.name }}</span></label>
+      {% endfor %}
+      {% endif %}
+      <p class="hint">Hiçbiri seçili değilse bu kapsamdaki mailler hiçbir AI'ya gönderilmez (engel kuralı).</p>
+    </fieldset>
+    <button type="submit" class="btn btn-primary">{% if account.form.rule_id.is_some() %}Değişikliği kaydet{% else %}Kuralı kaydet{% endif %}<span class="visually-hidden">: {{ account.name }}</span></button>
+  </form>
+</section>
+{% endfor %}
+{% endif %}
+{% endblock %}

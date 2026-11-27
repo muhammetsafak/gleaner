@@ -9,24 +9,32 @@ use clap::Args;
 use gleaner_ai::Registry;
 use gleaner_core::{AppPaths, Secrets};
 use gleaner_feeds::{Pipeline, Store};
+use gleaner_mail::{ImapConnector, Pipeline as MailPipeline};
 use tokio::net::TcpListener;
 use tokio::sync::Notify;
 
 use super::feeds::open_runtime;
-use crate::scheduler::{Scheduler, feed_cycle_job, refresh_on_notify};
-use crate::web::{self, AppState};
+use crate::scheduler::{Scheduler, feed_cycle_job, mail_cycle_job, refresh_on_notify};
+use crate::web::{self, AppState, MailWeb};
 
 #[derive(Debug, Args)]
 pub struct ServeArgs {}
 
 pub async fn run(paths: &AppPaths, _args: ServeArgs) -> anyhow::Result<()> {
     let (config, database) = open_runtime(paths)?;
-    let registry = Registry::from_config(&config.ai, &Secrets::keyring())?;
+    let secrets = Secrets::keyring();
+    let registry = Arc::new(Registry::from_config(&config.ai, &secrets)?);
     let pipeline = Arc::new(Pipeline::new(
         database.clone(),
-        Arc::new(registry),
+        Arc::clone(&registry),
         config.feeds.clone(),
     )?);
+    let mail_pipeline = Arc::new(MailPipeline::new(
+        database.clone(),
+        registry,
+        config.mail.clone(),
+        secrets.clone(),
+    ));
 
     // Loopback only; the address is not configurable (ADR-001).
     let address = SocketAddr::from((Ipv4Addr::LOCALHOST, config.server.port));
@@ -40,11 +48,20 @@ pub async fn run(paths: &AppPaths, _args: ServeArgs) -> anyhow::Result<()> {
         config.feeds.clone(),
         config.server.port,
     )
+    .with_mail(MailWeb::new(
+        Arc::clone(&mail_pipeline),
+        Arc::new(ImapConnector::new(secrets)),
+        config.ai.providers.keys().cloned().collect(),
+    ))
     .with_refresh(Arc::clone(&refresh));
 
     let interval = Duration::from_secs(u64::from(config.feeds.refresh_interval_minutes) * 60);
     let mut scheduler = Scheduler::new();
     scheduler.add(feed_cycle_job(Arc::clone(&pipeline), interval));
+    scheduler.add(mail_cycle_job(
+        mail_pipeline,
+        Duration::from_secs(u64::from(config.mail.sync_interval_minutes) * 60),
+    ));
     let scheduler = scheduler.spawn();
     let refresher = refresh_on_notify(pipeline, refresh);
 

@@ -1,0 +1,12 @@
+<article class="item mail-item" id="mail-{{ item.id }}" aria-labelledby="mail-title-{{ item.id }}">
+  <div class="item-top">
+    <p class="prio prio-{{ item.category_key }}">{{ item.category_label }}</p>
+    <p id="mail-title-{{ item.id }}" class="item-title"><a href="/mail/{{ item.id }}">{{ item.subject }}</a></p>
+  </div>
+  <p class="meta">{{ item.from }}{% if !item.received.is_empty() %} · {{ item.received }}{% endif %}</p>
+  {% if !item.summary.is_empty() %}<p class="summary">{{ item.summary }}</p>{% endif %}
+  {% if let Some(action) = item.action %}<p class="mail-action"><strong>Beklenen işlem:</strong> {{ action }}</p>{% endif %}
+  {% if let Some(deadline) = item.deadline %}<p class="mail-action"><strong>Son tarih:</strong> <time datetime="{{ deadline }}">{{ deadline }}</time></p>{% endif %}
+  {% if !item.reason.is_empty() %}<p class="reason"><strong>Neden bu öncelik:</strong> {{ item.reason }}</p>{% endif %}
+  {% if !item.providers.is_empty() %}<p class="hint">Ayıklayan: {{ item.providers }}</p>{% endif %}
+</article>
