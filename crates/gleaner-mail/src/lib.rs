@@ -4,13 +4,16 @@
 //! Phase 06 provides the account model ([`account`]), the IMAP source ([`imap`]), message
 //! parsing ([`parse`]), local storage ([`store`]), the sync loop ([`sync`]) and the provider
 //! policy gate ([`policy`]). Phase 07 adds triage ([`triage`]), the daily digest ([`digest`])
-//! and [`Pipeline::run_cycle`], the one call the scheduler makes. Drafts and write-back arrive
-//! in later phases.
+//! and [`Pipeline::run_cycle`], the one call the scheduler makes. Phase 09 adds reply drafts
+//! ([`drafts`]): the AI writes a first draft, the owner edits it, and it can be stored in the
+//! account's Drafts folder. Nothing in this crate sends mail. Label write-back arrives in a
+//! later phase.
 //!
 //! The `it-greenmail` feature enables integration tests that need a running GreenMail server.
 
 pub mod account;
 pub mod digest;
+pub mod drafts;
 pub mod imap;
 pub mod parse;
 pub mod policy;
@@ -32,6 +35,7 @@ pub use account::{Account, AccountConfig, AuthMethod, Credentials, Security};
 pub use digest::{
     Digest, DigestItem, DigestReport, DigestSection, DigestStore, Digester, MAX_ITEMS_PER_SECTION,
 };
+pub use drafts::{Draft, DraftStatus, DraftStore, Drafter};
 pub use imap::ImapSource;
 pub use policy::{NewRule, PolicyDecision, PolicyRule, PolicyStore};
 pub use source::{
@@ -67,6 +71,26 @@ pub enum Error {
     /// The account does not exist.
     #[error("account {0} not found")]
     AccountNotFound(i64),
+
+    /// The message does not exist.
+    #[error("message {0} not found")]
+    MessageNotFound(i64),
+
+    /// The draft does not exist.
+    #[error("draft {0} not found")]
+    DraftNotFound(i64),
+
+    /// The provider policy (ADR-008) allows no AI provider for this message.
+    #[error("message {0} may not be processed by AI: the provider policy blocks it")]
+    AiBlocked(i64),
+
+    /// A draft is not acceptable or is in the wrong state for the operation.
+    #[error("draft error: {0}")]
+    Draft(String),
+
+    /// The AI layer failed or answered with something unusable. Never carries mail content.
+    #[error("AI error: {0}")]
+    Ai(String),
 
     /// The TCP connection could not be established or broke.
     #[error("connection error: {0}")]
@@ -158,6 +182,7 @@ pub struct Pipeline {
     store: MailStore,
     triager: Triager,
     digester: Digester,
+    drafter: Drafter,
     connector: Arc<dyn SourceConnector>,
     config: MailConfig,
     /// Serializes cycles within this process, so two callers never triage the same mail twice
@@ -187,6 +212,13 @@ impl Pipeline {
         let store = MailStore::new(db.clone());
         let triage_store = TriageStore::new(store.clone());
         let policy = PolicyStore::new(db);
+        let drafter = Drafter::new(
+            DraftStore::new(store.clone()),
+            policy.clone(),
+            Arc::clone(&registry),
+            Arc::clone(&connector),
+            config.clone(),
+        );
         Self {
             triager: Triager::new(
                 triage_store.clone(),
@@ -195,6 +227,7 @@ impl Pipeline {
                 config.clone(),
             ),
             digester: Digester::new(triage_store, policy, registry, config.clone()),
+            drafter,
             store,
             connector,
             config,
@@ -223,6 +256,28 @@ impl Pipeline {
 
     pub fn digest_store(&self) -> &DigestStore {
         self.digester.store()
+    }
+
+    /// Stored reply drafts: read, list, edit, delete.
+    pub fn draft_store(&self) -> &DraftStore {
+        self.drafter.store()
+    }
+
+    /// The drafter itself, for callers that need to pass their own timestamp.
+    pub fn drafter(&self) -> &Drafter {
+        &self.drafter
+    }
+
+    /// Writes a reply draft for a message. The provider policy applies; a blocked message is
+    /// refused with [`Error::AiBlocked`] before any provider is called. Drafts are only ever
+    /// written on request, never by [`Pipeline::run_cycle`].
+    pub async fn generate_draft(&self, message_id: i64) -> Result<Draft> {
+        self.drafter.generate_draft(message_id, self.now()).await
+    }
+
+    /// Stores a draft in the account's Drafts folder. The message is not sent.
+    pub async fn save_draft_to_mailbox(&self, draft_id: i64) -> Result<Draft> {
+        self.drafter.save_to_mailbox(draft_id, self.now()).await
     }
 
     /// One scheduler tick: sync every enabled account, then run triage (which applies the

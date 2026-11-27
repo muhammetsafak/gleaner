@@ -396,7 +396,7 @@ async fn folders_are_listed_and_a_missing_folder_is_a_folder_error() {
 }
 
 #[tokio::test]
-async fn write_operations_are_not_supported_yet() {
+async fn label_and_flag_writes_are_not_supported_yet() {
     let _guard = MAILBOX.lock().await;
     let credentials = gleaner_mail::Credentials::Password(PASSWORD.to_owned());
     let mut source = ImapSource::connect(&account_config("it-write"), &credentials)
@@ -411,10 +411,8 @@ async fn write_operations_are_not_supported_yet() {
         source.set_flag("INBOX", 1, "\\Seen", true).await,
         Err(Error::Unsupported(_))
     ));
-    assert!(matches!(
-        source.append_draft(b"Subject: x\r\n\r\n").await,
-        Err(Error::Unsupported(_))
-    ));
-    assert_eq!(source.capabilities(), gleaner_mail::Capabilities::default());
+    // Storing drafts works everywhere; labels and flags arrive with write-back.
+    let capabilities = source.capabilities();
+    assert!(capabilities.drafts && !capabilities.labels && !capabilities.flags);
     source.close().await;
 }

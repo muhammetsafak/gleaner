@@ -6,7 +6,8 @@
 //! the scheduler polls.
 //!
 //! Reading never changes the mailbox: folders are opened with `EXAMINE` and bodies are
-//! fetched with `BODY.PEEK`.
+//! fetched with `BODY.PEEK`. The only write is [`MailSource::append_draft`], which `APPEND`s a
+//! message flagged `\Draft` to the account's Drafts folder; nothing is ever sent.
 
 use std::collections::HashMap;
 use std::fmt;
@@ -48,6 +49,21 @@ const FETCH_CHUNK_BYTES: u64 = 8 * 1024 * 1024;
 const FETCH_CHUNK_MESSAGES: usize = 50;
 /// Longest server line accepted during the STARTTLS exchange.
 const MAX_STARTTLS_LINE: usize = 8 * 1024;
+/// Flags of a stored draft: a draft, and already seen by its author.
+const DRAFT_FLAGS: &str = "(\\Seen \\Draft)";
+/// Folder names (ASCII, lowercase) that mean "drafts" when the server has no SPECIAL-USE
+/// attribute; checked against the last path component.
+const DRAFTS_FOLDER_NAMES: [&str; 9] = [
+    "drafts",
+    "draft",
+    "taslaklar",
+    "brouillons",
+    "borradores",
+    "bozze",
+    "rascunhos",
+    "utkast",
+    "kladder",
+];
 /// Metadata requested for the messages that are about to be fetched.
 const META_QUERY: &str = "(UID FLAGS RFC822.SIZE INTERNALDATE)";
 
@@ -131,6 +147,16 @@ impl ImapSource {
     }
 
     async fn list_folders_inner(&mut self) -> Result<Vec<FolderInfo>> {
+        Ok(self
+            .list_entries()
+            .await?
+            .into_iter()
+            .map(|entry| entry.info)
+            .collect())
+    }
+
+    /// Every folder with the SPECIAL-USE marker the server attached to it.
+    async fn list_entries(&mut self) -> Result<Vec<FolderEntry>> {
         let names: Vec<_> = self
             .session
             .list(Some(""), Some("*"))
@@ -141,15 +167,38 @@ impl ImapSource {
             .map_err(imap_error)?;
         Ok(names
             .iter()
-            .map(|name| FolderInfo {
-                name: name.name().to_owned(),
-                delimiter: name.delimiter().map(str::to_owned),
-                selectable: !name
+            .map(|name| FolderEntry {
+                info: FolderInfo {
+                    name: name.name().to_owned(),
+                    delimiter: name.delimiter().map(str::to_owned),
+                    selectable: !name
+                        .attributes()
+                        .iter()
+                        .any(|attr| matches!(attr, NameAttribute::NoSelect)),
+                },
+                is_drafts: name
                     .attributes()
                     .iter()
-                    .any(|attr| matches!(attr, NameAttribute::NoSelect)),
+                    .any(|attr| matches!(attr, NameAttribute::Drafts)),
             })
             .collect())
+    }
+
+    /// Stores `rfc822` in the Drafts folder, flagged `\Draft` (and `\Seen`, so the owner's own
+    /// draft does not show up as unread mail). The folder is never created: a server without a
+    /// recognizable Drafts folder is an error, not a reason to change the folder tree.
+    async fn append_draft_inner(&mut self, rfc822: &[u8]) -> Result<()> {
+        let entries = self.list_entries().await?;
+        let folder = choose_drafts_folder(&entries).ok_or_else(|| {
+            Error::Imap(
+                "the account has no Drafts folder (no \\Drafts attribute and no folder named Drafts)"
+                    .to_owned(),
+            )
+        })?;
+        self.session
+            .append(folder, Some(DRAFT_FLAGS), None, rfc822)
+            .await
+            .map_err(imap_error)
     }
 
     async fn fetch_new_inner(
@@ -326,8 +375,12 @@ impl ImapSource {
 #[async_trait]
 impl MailSource for ImapSource {
     fn capabilities(&self) -> Capabilities {
-        // Reading only. Write-back capabilities are detected in a later phase.
-        Capabilities::default()
+        // `APPEND` is part of IMAP4rev1, so storing drafts works on every server. Labels and
+        // flags are detected when write-back lands.
+        Capabilities {
+            drafts: true,
+            ..Capabilities::default()
+        }
     }
 
     async fn list_folders(&mut self) -> Result<Vec<FolderInfo>> {
@@ -343,6 +396,10 @@ impl MailSource for ImapSource {
         with_timeout(self.fetch_new_inner(folder, checkpoint, limits)).await
     }
 
+    async fn append_draft(&mut self, rfc822: &[u8]) -> Result<()> {
+        with_timeout(self.append_draft_inner(rfc822)).await
+    }
+
     async fn close(&mut self) {
         let _ = tokio::time::timeout(LOGOUT_TIMEOUT, self.session.logout()).await;
     }
@@ -352,6 +409,42 @@ async fn with_timeout<T>(operation: impl Future<Output = Result<T>>) -> Result<T
     tokio::time::timeout(OPERATION_TIMEOUT, operation)
         .await
         .map_err(|_| Error::Connection("the server did not answer in time".to_owned()))?
+}
+
+/// A listed folder plus whether the server marked it `\Drafts` (RFC 6154).
+#[derive(Debug, Clone)]
+struct FolderEntry {
+    info: FolderInfo,
+    is_drafts: bool,
+}
+
+/// Picks the Drafts folder: the one the server marks `\Drafts`, else the shallowest selectable
+/// folder whose last path component is a well-known drafts name. `None` when there is none.
+fn choose_drafts_folder(entries: &[FolderEntry]) -> Option<&str> {
+    if let Some(marked) = entries
+        .iter()
+        .find(|entry| entry.is_drafts && entry.info.selectable)
+    {
+        return Some(&marked.info.name);
+    }
+    entries
+        .iter()
+        .filter(|entry| entry.info.selectable)
+        .filter_map(|entry| {
+            let parts: Vec<&str> = match entry.info.delimiter.as_deref() {
+                Some(delimiter) if !delimiter.is_empty() => {
+                    entry.info.name.split(delimiter).collect()
+                }
+                _ => vec![entry.info.name.as_str()],
+            };
+            let leaf = parts.last().copied().unwrap_or("");
+            DRAFTS_FOLDER_NAMES
+                .iter()
+                .any(|name| leaf.eq_ignore_ascii_case(name))
+                .then_some((parts.len(), entry))
+        })
+        .min_by_key(|(depth, _)| *depth)
+        .map(|(_, entry)| entry.info.name.as_str())
 }
 
 /// Per-message data from the first, cheap fetch.
@@ -616,6 +709,65 @@ mod tests {
         assert!(chunks.iter().all(|c| c.len() <= FETCH_CHUNK_MESSAGES));
         assert_eq!(chunks.iter().map(Vec::len).sum::<usize>(), 122);
         assert!(chunk_by_size(&[]).is_empty());
+    }
+
+    fn entry(name: &str, delimiter: Option<&str>, drafts: bool, selectable: bool) -> FolderEntry {
+        FolderEntry {
+            info: FolderInfo {
+                name: name.to_owned(),
+                delimiter: delimiter.map(str::to_owned),
+                selectable,
+            },
+            is_drafts: drafts,
+        }
+    }
+
+    #[test]
+    fn the_special_use_attribute_beats_any_folder_name() {
+        let entries = [
+            entry("INBOX", Some("/"), false, true),
+            entry("Drafts", Some("/"), false, true),
+            entry("Entwuerfe", Some("/"), true, true),
+        ];
+        assert_eq!(choose_drafts_folder(&entries), Some("Entwuerfe"));
+    }
+
+    #[test]
+    fn without_special_use_a_well_known_name_is_found_at_any_depth() {
+        let entries = [
+            entry("INBOX", Some("."), false, true),
+            entry("INBOX.Sent", Some("."), false, true),
+            entry("INBOX.Drafts", Some("."), false, true),
+        ];
+        assert_eq!(choose_drafts_folder(&entries), Some("INBOX.Drafts"));
+
+        let gmail = [
+            entry("[Gmail]", Some("/"), false, false),
+            entry("[Gmail]/Drafts", Some("/"), false, true),
+        ];
+        assert_eq!(choose_drafts_folder(&gmail), Some("[Gmail]/Drafts"));
+    }
+
+    #[test]
+    fn the_shallowest_match_wins_and_unselectable_folders_are_skipped() {
+        let entries = [
+            entry("Archive/Drafts", Some("/"), false, true),
+            entry("drafts", Some("/"), false, true),
+            entry("Taslaklar", Some("/"), false, false),
+        ];
+        assert_eq!(choose_drafts_folder(&entries), Some("drafts"));
+        let only_container = [entry("Drafts", Some("/"), true, false)];
+        assert_eq!(choose_drafts_folder(&only_container), None);
+    }
+
+    #[test]
+    fn no_candidate_means_no_folder() {
+        let entries = [
+            entry("INBOX", Some("/"), false, true),
+            entry("Draftsman", Some("/"), false, true),
+        ];
+        assert_eq!(choose_drafts_folder(&entries), None);
+        assert_eq!(choose_drafts_folder(&[]), None);
     }
 
     #[test]
