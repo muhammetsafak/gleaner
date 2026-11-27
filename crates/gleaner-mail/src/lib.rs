@@ -3,19 +3,35 @@
 //!
 //! Phase 06 provides the account model ([`account`]), the IMAP source ([`imap`]), message
 //! parsing ([`parse`]), local storage ([`store`]), the sync loop ([`sync`]) and the provider
-//! policy gate ([`policy`]). Triage, drafts and write-back arrive in later phases.
+//! policy gate ([`policy`]). Phase 07 adds triage ([`triage`]), the daily digest ([`digest`])
+//! and [`Pipeline::run_cycle`], the one call the scheduler makes. Drafts and write-back arrive
+//! in later phases.
 //!
 //! The `it-greenmail` feature enables integration tests that need a running GreenMail server.
 
 pub mod account;
+pub mod digest;
 pub mod imap;
 pub mod parse;
 pub mod policy;
+mod prompts;
 pub mod source;
 pub mod store;
 pub mod sync;
+pub mod triage;
+
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use chrono::{DateTime, NaiveDate, Utc};
+use gleaner_ai::Registry;
+use gleaner_core::config::MailConfig;
+use gleaner_core::{Database, Secrets};
 
 pub use account::{Account, AccountConfig, AuthMethod, Credentials, Security};
+pub use digest::{
+    Digest, DigestItem, DigestReport, DigestSection, DigestStore, Digester, MAX_ITEMS_PER_SECTION,
+};
 pub use imap::ImapSource;
 pub use policy::{NewRule, PolicyDecision, PolicyRule, PolicyStore};
 pub use source::{
@@ -23,6 +39,10 @@ pub use source::{
 };
 pub use store::{MailStore, StoredMessage};
 pub use sync::{SyncReport, sync_account, sync_imap_account};
+pub use triage::{
+    Category, MAX_ATTEMPTS, Triage, TriageReport, TriageStatus, TriageStore, TriagedMessage,
+    Triager,
+};
 
 /// Result alias for the mail crate.
 pub type Result<T> = std::result::Result<T, Error>;
@@ -39,6 +59,10 @@ pub enum Error {
     /// A policy rule is not acceptable.
     #[error("invalid policy rule: {0}")]
     InvalidRule(String),
+
+    /// Stored triage or digest data cannot be read back.
+    #[error("triage data error: {0}")]
+    Triage(String),
 
     /// The account does not exist.
     #[error("account {0} not found")]
@@ -79,4 +103,182 @@ pub(crate) fn run_db<T>(
     f: impl FnOnce(&mut rusqlite::Connection) -> Result<T>,
 ) -> Result<T> {
     db.with_conn(|conn| Ok(f(conn)))?
+}
+
+/// Opens a [`MailSource`] for an account. The pipeline asks it once per account and cycle;
+/// tests plug in an in-memory source.
+#[async_trait]
+pub trait SourceConnector: Send + Sync {
+    async fn connect(&self, account: &Account) -> Result<Box<dyn MailSource>>;
+}
+
+/// Connects to the account's IMAP server with the password from the secret store.
+pub struct ImapConnector {
+    secrets: Secrets,
+}
+
+impl ImapConnector {
+    pub fn new(secrets: Secrets) -> Self {
+        Self { secrets }
+    }
+}
+
+#[async_trait]
+impl SourceConnector for ImapConnector {
+    async fn connect(&self, account: &Account) -> Result<Box<dyn MailSource>> {
+        let credentials = account::load_credentials(account, &self.secrets)?;
+        let source = ImapSource::connect(&account.config, &credentials).await?;
+        Ok(Box::new(source))
+    }
+}
+
+/// What a cycle did for one account.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AccountCycle {
+    pub account_id: i64,
+    /// New messages stored.
+    pub inserted: u32,
+    /// Of those, how many the policy blocks from AI.
+    pub blocked: u32,
+    /// The sync failure, when it failed; the account's `last_error` carries it too.
+    pub error: Option<String>,
+}
+
+/// What [`Pipeline::run_cycle`] did.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CycleReport {
+    pub accounts: Vec<AccountCycle>,
+    pub triage: TriageReport,
+}
+
+type Clock = Arc<dyn Fn() -> DateTime<Utc> + Send + Sync>;
+
+/// The mail pipeline the scheduler drives: sync every enabled account, then triage what is new.
+pub struct Pipeline {
+    store: MailStore,
+    triager: Triager,
+    digester: Digester,
+    connector: Arc<dyn SourceConnector>,
+    config: MailConfig,
+    /// Serializes cycles within this process, so two callers never triage the same mail twice
+    /// or overspend the daily call limit.
+    cycle_lock: tokio::sync::Mutex<()>,
+    clock: Clock,
+}
+
+impl Pipeline {
+    /// Builds the pipeline with the IMAP connector.
+    pub fn new(
+        db: Database,
+        registry: Arc<Registry>,
+        config: MailConfig,
+        secrets: Secrets,
+    ) -> Self {
+        Self::with_connector(db, registry, config, Arc::new(ImapConnector::new(secrets)))
+    }
+
+    /// Builds the pipeline with a custom source connector (tests).
+    pub fn with_connector(
+        db: Database,
+        registry: Arc<Registry>,
+        config: MailConfig,
+        connector: Arc<dyn SourceConnector>,
+    ) -> Self {
+        let store = MailStore::new(db.clone());
+        let triage_store = TriageStore::new(store.clone());
+        let policy = PolicyStore::new(db);
+        Self {
+            triager: Triager::new(
+                triage_store.clone(),
+                policy.clone(),
+                Arc::clone(&registry),
+                config.clone(),
+            ),
+            digester: Digester::new(triage_store, policy, registry, config.clone()),
+            store,
+            connector,
+            config,
+            cycle_lock: tokio::sync::Mutex::new(()),
+            clock: Arc::new(Utc::now),
+        }
+    }
+
+    /// Replaces the clock (tests pin it so the daily call limit and the digest day are stable).
+    pub fn with_clock(mut self, clock: impl Fn() -> DateTime<Utc> + Send + Sync + 'static) -> Self {
+        self.clock = Arc::new(clock);
+        self
+    }
+
+    fn now(&self) -> DateTime<Utc> {
+        (self.clock)()
+    }
+
+    pub fn store(&self) -> &MailStore {
+        &self.store
+    }
+
+    pub fn triage_store(&self) -> &TriageStore {
+        self.triager.store()
+    }
+
+    pub fn digest_store(&self) -> &DigestStore {
+        self.digester.store()
+    }
+
+    /// One scheduler tick: sync every enabled account, then run triage (which applies the
+    /// provider policy to each new message before any AI call).
+    ///
+    /// A failing account does not stop the others, and mail that is already stored is triaged
+    /// even when every sync failed. Later phases add their steps here (label write-back).
+    pub async fn run_cycle(&self) -> Result<CycleReport> {
+        let _guard = self.cycle_lock.lock().await;
+        let limits = FetchLimits::with_max_body_bytes(self.config.max_body_bytes);
+
+        let mut accounts = Vec::new();
+        for account in self
+            .store
+            .list_accounts()?
+            .into_iter()
+            .filter(|account| account.enabled)
+        {
+            let synced = async {
+                let mut source = self.connector.connect(&account).await?;
+                let report = sync_account(source.as_mut(), &self.store, &account, &limits).await;
+                source.close().await;
+                report
+            }
+            .await;
+            accounts.push(match synced {
+                Ok(report) => AccountCycle {
+                    account_id: account.id,
+                    inserted: report.inserted(),
+                    blocked: report.blocked(),
+                    error: report.errors().first().cloned(),
+                },
+                Err(error) => {
+                    tracing::warn!(account = account.id, "mail sync failed: {error}");
+                    let message = error.to_string();
+                    self.store.record_sync_result(account.id, Some(&message))?;
+                    AccountCycle {
+                        account_id: account.id,
+                        inserted: 0,
+                        blocked: 0,
+                        error: Some(message),
+                    }
+                }
+            });
+        }
+
+        let triage = self.triager.run(self.now()).await?;
+        Ok(CycleReport { accounts, triage })
+    }
+
+    /// Writes the digest of `day` (today, UTC, when `None`) from the mails triaged that day.
+    pub async fn digest(&self, day: Option<NaiveDate>) -> Result<DigestReport> {
+        let _guard = self.cycle_lock.lock().await;
+        let now = self.now();
+        self.digester
+            .generate(day.unwrap_or_else(|| now.date_naive()), now)
+            .await
+    }
 }
