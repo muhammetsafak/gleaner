@@ -1,0 +1,12 @@
+From: Ops Alerts <ops@alerts.example>
+To: gleaner@localhost
+Subject: URGENT: payment service is down
+Date: Wed, 25 Nov 2026 08:05:00 +0000
+Message-ID: <seed-outage@alerts.example>
+In-Reply-To: <seed-earlier-alert@alerts.example>
+References: <seed-earlier-alert@alerts.example>
+MIME-Version: 1.0
+Content-Type: text/plain; charset=utf-8
+
+The payment service has been failing health checks since 08:00 UTC.
+Customers cannot check out. Please acknowledge as soon as you see this.

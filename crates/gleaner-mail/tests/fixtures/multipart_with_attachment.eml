@@ -1,0 +1,29 @@
+From: Build Bot <ci@example.com>
+To: team@example.com
+Subject: Build #42 passed
+Date: Wed, 26 Nov 2026 10:00:00 +0000
+Message-ID: <build-42@example.com>
+In-Reply-To: <build-41@example.com>
+References: <build-40@example.com> <build-41@example.com>
+MIME-Version: 1.0
+Content-Type: multipart/mixed; boundary="outer"
+
+--outer
+Content-Type: multipart/alternative; boundary="inner"
+
+--inner
+Content-Type: text/plain; charset=utf-8
+
+All 120 tests passed.
+--inner
+Content-Type: text/html; charset=utf-8
+
+<p>All <b>120</b> tests passed.</p>
+--inner--
+--outer
+Content-Type: application/octet-stream; name="log.bin"
+Content-Transfer-Encoding: base64
+Content-Disposition: attachment; filename="log.bin"
+
+AAECAwQFBgcICQoLDA0ODw==
+--outer--

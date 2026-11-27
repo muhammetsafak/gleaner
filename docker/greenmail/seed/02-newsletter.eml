@@ -1,0 +1,16 @@
+From: Rust Weekly <news@newsletter.example>
+To: gleaner@localhost
+Subject: This week in Rust
+Date: Wed, 25 Nov 2026 07:30:00 +0000
+Message-ID: <seed-newsletter@newsletter.example>
+List-Id: <weekly.newsletter.example>
+List-Unsubscribe: <https://newsletter.example/unsubscribe>
+MIME-Version: 1.0
+Content-Type: text/html; charset=utf-8
+
+<html><body>
+<h1>This week in Rust</h1>
+<p>A new release is out. <a href="https://newsletter.example/issue/1">Read more</a></p>
+<img src="https://tracker.newsletter.example/open.gif" width="1" height="1">
+<script>document.location = "https://evil.example/";</script>
+</body></html>
