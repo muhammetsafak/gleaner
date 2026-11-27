@@ -1,9 +1,9 @@
 //! The mail source abstraction (ADR-005).
 //!
 //! Everything that reads mail goes through [`MailSource`], so IMAP is one implementation and
-//! further providers (for example a Graph API source) can follow. Reading is complete in this
-//! phase; the write methods exist so the trait is final, and report
-//! [`Error::Unsupported`](crate::Error::Unsupported) until write-back lands.
+//! further providers (for example a Graph API source) can follow. The write methods (labels,
+//! flags and keywords, drafts) default to [`Error::Unsupported`](crate::Error::Unsupported);
+//! a source overrides what its server can do and says so in [`Capabilities`].
 
 use async_trait::async_trait;
 
@@ -14,9 +14,10 @@ use crate::parse::ParsedMessage;
 /// (ADR-005); the Gleaner page itself is always the primary triage view.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Capabilities {
-    /// Labels or categories can be attached to a message.
+    /// Labels or categories can be attached to a message (Gmail `X-GM-LABELS`).
     pub labels: bool,
-    /// Standard flags and keywords can be set on a message.
+    /// Standard flags and keywords can be set on a message. Whether a folder takes new
+    /// keywords is per folder; see [`MailSource::open_for_write`].
     pub flags: bool,
     /// Draft messages can be stored in the mailbox.
     pub drafts: bool,
@@ -31,6 +32,15 @@ pub struct FolderInfo {
     pub delimiter: Option<String>,
     /// `false` for containers that cannot hold messages.
     pub selectable: bool,
+}
+
+/// A folder opened for writing: what the server says about it right now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WritableFolder {
+    /// Current `UIDVALIDITY`; UIDs stored earlier only mean something while it is unchanged.
+    pub uid_validity: u32,
+    /// New keywords can be stored in this folder (IMAP `PERMANENTFLAGS` allows them).
+    pub keywords: bool,
 }
 
 /// Where the previous sync of one folder stopped.
@@ -124,9 +134,21 @@ pub trait MailSource: Send {
         limits: &FetchLimits,
     ) -> Result<FetchBatch>;
 
+    /// Opens `folder` read-write and reports its `UIDVALIDITY` and keyword support. Call it
+    /// before [`set_label`](Self::set_label), [`remove_label`](Self::remove_label) or
+    /// [`set_flag`](Self::set_flag) on that folder.
+    async fn open_for_write(&mut self, _folder: &str) -> Result<WritableFolder> {
+        Err(crate::Error::Unsupported("writing to folders"))
+    }
+
     /// Attaches a label or category to a message.
     async fn set_label(&mut self, _folder: &str, _uid: u32, _label: &str) -> Result<()> {
         Err(crate::Error::Unsupported("setting labels"))
+    }
+
+    /// Detaches a label or category from a message. Removing one that is not there is fine.
+    async fn remove_label(&mut self, _folder: &str, _uid: u32, _label: &str) -> Result<()> {
+        Err(crate::Error::Unsupported("removing labels"))
     }
 
     /// Sets or clears a flag or keyword on a message.

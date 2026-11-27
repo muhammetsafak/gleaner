@@ -6,8 +6,11 @@
 //! the scheduler polls.
 //!
 //! Reading never changes the mailbox: folders are opened with `EXAMINE` and bodies are
-//! fetched with `BODY.PEEK`. The only write is [`MailSource::append_draft`], which `APPEND`s a
-//! message flagged `\Draft` to the account's Drafts folder; nothing is ever sent.
+//! fetched with `BODY.PEEK`. The writes are [`MailSource::append_draft`], which `APPEND`s a
+//! message flagged `\Draft` to the account's Drafts folder, and the label write-back of
+//! phase 11: `STORE` of a Gmail label (`X-GM-LABELS`, when the server advertises `X-GM-EXT-1`)
+//! or of a keyword (when the folder's `PERMANENTFLAGS` allow it). Writing needs `SELECT`
+//! instead of `EXAMINE`. Nothing is ever sent.
 
 use std::collections::HashMap;
 use std::fmt;
@@ -17,7 +20,7 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use async_imap::imap_proto::{Response, Status};
-use async_imap::types::{Fetch, Flag, NameAttribute};
+use async_imap::types::{Capability, Fetch, Flag, NameAttribute};
 use async_imap::{Authenticator, Client, Session};
 use async_trait::async_trait;
 use futures::TryStreamExt;
@@ -34,7 +37,10 @@ use crate::account::{AccountConfig, Credentials, Security};
 use crate::parse::{parse_headers_only, parse_message};
 use crate::source::{
     Capabilities, Checkpoint, FetchBatch, FetchLimits, FetchedMessage, FolderInfo, MailSource,
+    WritableFolder,
 };
+use crate::triage::Category;
+use crate::writeback::{flags_query, gmail_labels_query, keyword_for};
 use crate::{Error, Result};
 
 /// Time allowed for TCP connect, TLS handshake and login together.
@@ -70,6 +76,51 @@ const META_QUERY: &str = "(UID FLAGS RFC822.SIZE INTERNALDATE)";
 /// A connected, authenticated IMAP session.
 pub struct ImapSource {
     session: Session<MailStream>,
+    /// The server advertised `X-GM-EXT-1`: Gmail labels are available.
+    gmail: bool,
+    /// The folder the session currently has open, and how.
+    selected: Option<Selected>,
+}
+
+/// A folder the session has open.
+struct Selected {
+    folder: String,
+    /// Opened with `SELECT` (read-write) rather than `EXAMINE`.
+    writable: bool,
+    /// The server lets clients create keywords (`\*` in `PERMANENTFLAGS`).
+    may_create_keywords: bool,
+    /// Keywords the server lists in `PERMANENTFLAGS`, lowercase.
+    permanent_keywords: Vec<String>,
+}
+
+impl Selected {
+    fn from_mailbox(folder: &str, writable: bool, mailbox: &async_imap::types::Mailbox) -> Self {
+        Self {
+            folder: folder.to_owned(),
+            writable,
+            may_create_keywords: mailbox
+                .permanent_flags
+                .iter()
+                .any(|flag| matches!(flag, Flag::MayCreate)),
+            permanent_keywords: mailbox
+                .permanent_flags
+                .iter()
+                .filter_map(|flag| match flag {
+                    Flag::Custom(name) => Some(name.to_ascii_lowercase()),
+                    _ => None,
+                })
+                .collect(),
+        }
+    }
+
+    /// Whether `keyword` can be stored permanently in this folder.
+    fn allows_keyword(&self, keyword: &str) -> bool {
+        self.may_create_keywords
+            || self
+                .permanent_keywords
+                .iter()
+                .any(|known| known.eq_ignore_ascii_case(keyword))
+    }
 }
 
 impl fmt::Debug for ImapSource {
@@ -143,7 +194,20 @@ impl ImapSource {
                 .await
                 .map_err(|(err, _)| Error::Auth(err.to_string()))?,
         };
-        Ok(Self { session })
+        let mut source = Self {
+            session,
+            gmail: false,
+            selected: None,
+        };
+        // Which write-back style applies is decided once, from what the server advertises
+        // after login. A failing CAPABILITY only costs the Gmail labels.
+        source.gmail = match source.session.capabilities().await {
+            Ok(capabilities) => capabilities.iter().any(|capability| {
+                matches!(capability, Capability::Atom(name) if name.eq_ignore_ascii_case("X-GM-EXT-1"))
+            }),
+            Err(_) => false,
+        };
+        Ok(source)
     }
 
     async fn list_folders_inner(&mut self) -> Result<Vec<FolderInfo>> {
@@ -201,13 +265,85 @@ impl ImapSource {
             .map_err(imap_error)
     }
 
+    /// Opens `folder` with `SELECT` unless it is already open read-write.
+    async fn ensure_writable(&mut self, folder: &str) -> Result<()> {
+        if self
+            .selected
+            .as_ref()
+            .is_some_and(|selected| selected.writable && selected.folder == folder)
+        {
+            return Ok(());
+        }
+        self.open_for_write_inner(folder).await.map(|_| ())
+    }
+
+    async fn open_for_write_inner(&mut self, folder: &str) -> Result<WritableFolder> {
+        self.selected = None;
+        let mailbox = self.session.select(folder).await.map_err(imap_error)?;
+        let uid_validity = mailbox
+            .uid_validity
+            .ok_or_else(|| Error::Imap("server did not report UIDVALIDITY".to_owned()))?;
+        let selected = Selected::from_mailbox(folder, true, &mailbox);
+        let keywords = Category::ALL
+            .iter()
+            .all(|category| selected.allows_keyword(keyword_for(*category)));
+        self.selected = Some(selected);
+        Ok(WritableFolder {
+            uid_validity,
+            keywords,
+        })
+    }
+
+    /// `UID STORE` of one data item on one message. The responses are drained so the session
+    /// stays in sync; they carry nothing Gleaner needs.
+    async fn store_inner(&mut self, folder: &str, uid: u32, query: &str) -> Result<()> {
+        self.ensure_writable(folder).await?;
+        let _: Vec<Fetch> = self
+            .session
+            .uid_store(uid.to_string(), query)
+            .await
+            .map_err(imap_error)?
+            .try_collect()
+            .await
+            .map_err(imap_error)?;
+        Ok(())
+    }
+
+    async fn label_inner(&mut self, folder: &str, uid: u32, label: &str, add: bool) -> Result<()> {
+        if !self.gmail {
+            return Err(Error::Unsupported("labels need a Gmail server"));
+        }
+        let query = gmail_labels_query(add, label)?;
+        self.store_inner(folder, uid, &query).await
+    }
+
+    async fn flag_inner(&mut self, folder: &str, uid: u32, flag: &str, on: bool) -> Result<()> {
+        let query = flags_query(on, flag)?;
+        self.ensure_writable(folder).await?;
+        let is_keyword = !flag.starts_with('\\');
+        if is_keyword
+            && !self
+                .selected
+                .as_ref()
+                .is_some_and(|selected| selected.allows_keyword(flag))
+        {
+            return Err(Error::Unsupported(
+                "this folder does not allow keywords (PERMANENTFLAGS)",
+            ));
+        }
+        self.store_inner(folder, uid, &query).await
+    }
+
     async fn fetch_new_inner(
         &mut self,
         folder: &str,
         checkpoint: Option<Checkpoint>,
         limits: &FetchLimits,
     ) -> Result<FetchBatch> {
+        // Whatever happens next, the session no longer has the previous folder open for writing.
+        self.selected = None;
         let mailbox = self.session.examine(folder).await.map_err(imap_error)?;
+        self.selected = Some(Selected::from_mailbox(folder, false, &mailbox));
         let uid_validity = mailbox
             .uid_validity
             .ok_or_else(|| Error::Imap("server did not report UIDVALIDITY".to_owned()))?;
@@ -375,11 +511,13 @@ impl ImapSource {
 #[async_trait]
 impl MailSource for ImapSource {
     fn capabilities(&self) -> Capabilities {
-        // `APPEND` is part of IMAP4rev1, so storing drafts works on every server. Labels and
-        // flags are detected when write-back lands.
+        // `APPEND` is part of IMAP4rev1, so storing drafts works on every server. Labels
+        // exist on Gmail only; keywords are an IMAP4rev1 feature whose per-folder permission
+        // `open_for_write` reports.
         Capabilities {
+            labels: self.gmail,
+            flags: true,
             drafts: true,
-            ..Capabilities::default()
         }
     }
 
@@ -394,6 +532,22 @@ impl MailSource for ImapSource {
         limits: &FetchLimits,
     ) -> Result<FetchBatch> {
         with_timeout(self.fetch_new_inner(folder, checkpoint, limits)).await
+    }
+
+    async fn open_for_write(&mut self, folder: &str) -> Result<WritableFolder> {
+        with_timeout(self.open_for_write_inner(folder)).await
+    }
+
+    async fn set_label(&mut self, folder: &str, uid: u32, label: &str) -> Result<()> {
+        with_timeout(self.label_inner(folder, uid, label, true)).await
+    }
+
+    async fn remove_label(&mut self, folder: &str, uid: u32, label: &str) -> Result<()> {
+        with_timeout(self.label_inner(folder, uid, label, false)).await
+    }
+
+    async fn set_flag(&mut self, folder: &str, uid: u32, flag: &str, on: bool) -> Result<()> {
+        with_timeout(self.flag_inner(folder, uid, flag, on)).await
     }
 
     async fn append_draft(&mut self, rfc822: &[u8]) -> Result<()> {
@@ -687,6 +841,28 @@ mod tests {
         };
         assert_eq!(auth.process(b""), "p");
         assert_eq!(auth.process(b"{\"status\":\"400\"}"), "");
+    }
+
+    #[test]
+    fn keywords_are_allowed_by_the_wildcard_or_by_name() {
+        let mailbox = |flags: Vec<Flag<'static>>| async_imap::types::Mailbox {
+            permanent_flags: flags,
+            ..Default::default()
+        };
+        let open =
+            Selected::from_mailbox("INBOX", true, &mailbox(vec![Flag::Seen, Flag::MayCreate]));
+        assert!(open.allows_keyword("Gleaner-Urgent"));
+
+        let fixed = Selected::from_mailbox(
+            "INBOX",
+            true,
+            &mailbox(vec![Flag::Seen, Flag::Custom("gleaner-urgent".into())]),
+        );
+        assert!(fixed.allows_keyword("Gleaner-Urgent"));
+        assert!(!fixed.allows_keyword("Gleaner-Today"));
+
+        let none = Selected::from_mailbox("INBOX", true, &mailbox(vec![Flag::Seen, Flag::Deleted]));
+        assert!(!none.allows_keyword("Gleaner-Urgent"));
     }
 
     #[test]

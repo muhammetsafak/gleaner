@@ -60,7 +60,7 @@ fn account_config(name: &str) -> AccountConfig {
     }
 }
 
-/// A raw session for test setup (the product code has no write path yet).
+/// A raw session for test setup, independent of the product code under test.
 async fn raw_session() -> Session<TcpStream> {
     let tcp = TcpStream::connect((HOST, port()))
         .await
@@ -396,23 +396,20 @@ async fn folders_are_listed_and_a_missing_folder_is_a_folder_error() {
 }
 
 #[tokio::test]
-async fn label_and_flag_writes_are_not_supported_yet() {
+async fn labels_are_gmail_only_while_keywords_and_drafts_are_available() {
     let _guard = MAILBOX.lock().await;
     let credentials = gleaner_mail::Credentials::Password(PASSWORD.to_owned());
     let mut source = ImapSource::connect(&account_config("it-write"), &credentials)
         .await
         .expect("connect");
 
+    // GreenMail does not advertise X-GM-EXT-1, so there are no labels; the write path for
+    // keywords is covered by writeback_greenmail.rs.
     assert!(matches!(
         source.set_label("INBOX", 1, "x").await,
         Err(Error::Unsupported(_))
     ));
-    assert!(matches!(
-        source.set_flag("INBOX", 1, "\\Seen", true).await,
-        Err(Error::Unsupported(_))
-    ));
-    // Storing drafts works everywhere; labels and flags arrive with write-back.
     let capabilities = source.capabilities();
-    assert!(capabilities.drafts && !capabilities.labels && !capabilities.flags);
+    assert!(capabilities.drafts && capabilities.flags && !capabilities.labels);
     source.close().await;
 }

@@ -4,13 +4,13 @@ use std::fmt::Write as _;
 use std::io::{BufRead, IsTerminal, Write};
 
 use anyhow::{Context, bail};
-use clap::{Args, Subcommand};
+use clap::{Args, Subcommand, ValueEnum};
 use gleaner_core::{AppPaths, Config, Database, Secrets};
 use gleaner_mail::account::{add_account, load_credentials};
 use gleaner_mail::sync::sync_imap_account;
 use gleaner_mail::{
     Account, AccountConfig, AuthMethod, FetchLimits, ImapSource, MailSource, MailStore, NewRule,
-    PolicyRule, PolicyStore, Security,
+    PolicyRule, PolicyStore, Security, WritebackStore,
 };
 
 #[derive(Debug, Args)]
@@ -44,6 +44,25 @@ pub enum AccountsCommand {
         /// Provider name from the `[ai.providers]` config section.
         provider: String,
     },
+    /// Turn writing triage labels back into the mailbox on or off for an account.
+    ///
+    /// On Gmail the category becomes a `Gleaner/<Category>` label; on other IMAP servers it
+    /// becomes a `Gleaner-<Category>` keyword where the server allows keywords. Off by default.
+    /// Turning it off leaves marks that are already there untouched.
+    Writeback {
+        /// Account ID as shown by `accounts list`.
+        id: i64,
+        /// `on` or `off`.
+        #[arg(value_enum)]
+        state: Switch,
+    },
+}
+
+/// The argument of `accounts writeback`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum Switch {
+    On,
+    Off,
 }
 
 /// Answers for `accounts add`; every missing one is prompted for.
@@ -81,6 +100,7 @@ pub async fn run(paths: &AppPaths, args: AccountsArgs) -> anyhow::Result<()> {
     let database = Database::open(&paths.database_file())?;
     let store = MailStore::new(database.clone());
     let policy = PolicyStore::new(database);
+    let writeback = WritebackStore::new(&store);
 
     match args.command {
         AccountsCommand::Add(add) => {
@@ -97,7 +117,13 @@ pub async fn run(paths: &AppPaths, args: AccountsArgs) -> anyhow::Result<()> {
         AccountsCommand::List => {
             let accounts = store.list_accounts()?;
             let rules = policy.list_rules(None)?;
-            print!("{}", render_account_list(&accounts, &rules));
+            let mut writeback_on = Vec::new();
+            for account in &accounts {
+                if writeback.is_enabled(account.id)? {
+                    writeback_on.push(account.id);
+                }
+            }
+            print!("{}", render_account_list(&accounts, &rules, &writeback_on));
             Ok(())
         }
         AccountsCommand::Test { id } => {
@@ -132,7 +158,26 @@ pub async fn run(paths: &AppPaths, args: AccountsArgs) -> anyhow::Result<()> {
             );
             Ok(())
         }
+        AccountsCommand::Writeback { id, state } => {
+            require_account(&store, id)?;
+            println!("{}", set_writeback(&writeback, id, state)?);
+            Ok(())
+        }
     }
+}
+
+/// Switches label write-back for the account and describes the result.
+fn set_writeback(store: &WritebackStore, id: i64, state: Switch) -> anyhow::Result<String> {
+    let on = state == Switch::On;
+    store.set_enabled(id, on)?;
+    Ok(if on {
+        format!(
+            "account {id}: triage labels will be written to the mailbox after each cycle \
+             (a Gmail label, or an IMAP keyword where the server allows it)"
+        )
+    } else {
+        format!("account {id}: no more labels will be written; marks already in the mailbox stay")
+    })
 }
 
 fn require_account(store: &MailStore, id: i64) -> anyhow::Result<Account> {
@@ -217,8 +262,12 @@ async fn test_connection(account: &Account, secrets: &Secrets) -> anyhow::Result
     Ok(out.trim_end().to_owned())
 }
 
-/// Text of `accounts list`.
-pub fn render_account_list(accounts: &[Account], rules: &[PolicyRule]) -> String {
+/// Text of `accounts list`. `writeback_on` are the ids of the accounts that write labels back.
+pub fn render_account_list(
+    accounts: &[Account],
+    rules: &[PolicyRule],
+    writeback_on: &[i64],
+) -> String {
     if accounts.is_empty() {
         return "no accounts yet; add one with `gleaner accounts add`\n".to_owned();
     }
@@ -231,7 +280,7 @@ pub fn render_account_list(accounts: &[Account], rules: &[PolicyRule]) -> String
             .collect();
         let _ = writeln!(
             out,
-            "{id}\t{name}\t{email}\t{host}:{port} ({security})\tfolders: {folders}\tlast sync: {sync}\tAI: {ai}{error}",
+            "{id}\t{name}\t{email}\t{host}:{port} ({security})\tfolders: {folders}\tlast sync: {sync}\tAI: {ai}\tlabel write-back: {writeback}{error}",
             id = account.id,
             name = cfg.name,
             email = cfg.email,
@@ -241,6 +290,11 @@ pub fn render_account_list(accounts: &[Account], rules: &[PolicyRule]) -> String
             folders = cfg.folders.join(","),
             sync = account.last_sync_at.as_deref().unwrap_or("never"),
             ai = describe_policy(&own),
+            writeback = if writeback_on.contains(&account.id) {
+                "on"
+            } else {
+                "off"
+            },
             error = account
                 .last_error
                 .as_deref()
@@ -458,21 +512,23 @@ mod tests {
     use super::*;
     use gleaner_core::Database;
 
+    fn setup_config() -> AccountConfig {
+        AccountConfig {
+            name: "work".to_owned(),
+            email: "me@example.com".to_owned(),
+            host: "imap.example.com".to_owned(),
+            port: 993,
+            security: Security::Tls,
+            auth: AuthMethod::Password,
+            username: "me@example.com".to_owned(),
+            folders: vec!["INBOX".to_owned()],
+        }
+    }
+
     fn setup() -> (MailStore, PolicyStore, Account) {
         let db = Database::open_in_memory().expect("db");
         let store = MailStore::new(db.clone());
-        let account = store
-            .insert_account(&AccountConfig {
-                name: "work".to_owned(),
-                email: "me@example.com".to_owned(),
-                host: "imap.example.com".to_owned(),
-                port: 993,
-                security: Security::Tls,
-                auth: AuthMethod::Password,
-                username: "me@example.com".to_owned(),
-                folders: vec!["INBOX".to_owned()],
-            })
-            .expect("account");
+        let account = store.insert_account(&setup_config()).expect("account");
         (store, PolicyStore::new(db), account)
     }
 
@@ -518,7 +574,7 @@ mod tests {
     #[test]
     fn list_shows_blocked_by_default_and_allowed_providers_after_allow() {
         let (store, policy, account) = setup();
-        let text = render_account_list(&store.list_accounts().unwrap(), &[]);
+        let text = render_account_list(&store.list_accounts().unwrap(), &[], &[]);
         assert!(text.contains("work"), "{text}");
         assert!(text.contains("imap.example.com:993 (tls)"), "{text}");
         assert!(text.contains("AI: blocked (no rule)"), "{text}");
@@ -534,7 +590,7 @@ mod tests {
             })
             .unwrap();
         let rules = policy.list_rules(None).unwrap();
-        let text = render_account_list(&store.list_accounts().unwrap(), &rules);
+        let text = render_account_list(&store.list_accounts().unwrap(), &rules, &[]);
         assert!(
             text.contains("allowed: local (+1 narrower rule(s))"),
             "{text}"
@@ -543,7 +599,82 @@ mod tests {
 
     #[test]
     fn empty_list_points_to_add() {
-        assert!(render_account_list(&[], &[]).contains("gleaner accounts add"));
+        assert!(render_account_list(&[], &[], &[]).contains("gleaner accounts add"));
+    }
+
+    #[test]
+    fn list_shows_whether_label_writeback_is_on() {
+        let (store, _, account) = setup();
+        let accounts = store.list_accounts().unwrap();
+
+        let off = render_account_list(&accounts, &[], &[]);
+        assert!(off.contains("label write-back: off"), "{off}");
+        let on = render_account_list(&accounts, &[], &[account.id]);
+        assert!(on.contains("label write-back: on"), "{on}");
+    }
+
+    #[test]
+    fn writeback_command_parses_on_and_off_and_rejects_anything_else() {
+        use clap::Parser;
+        for (word, expected) in [("on", Switch::On), ("off", Switch::Off)] {
+            let cli =
+                crate::cli::Cli::try_parse_from(["gleaner", "accounts", "writeback", "2", word])
+                    .expect("parses");
+            let crate::cli::Command::Accounts(args) = cli.command else {
+                panic!("not accounts");
+            };
+            let AccountsCommand::Writeback { id, state } = args.command else {
+                panic!("not writeback");
+            };
+            assert_eq!((id, state), (2, expected));
+        }
+        for bad in [
+            &["gleaner", "accounts", "writeback", "2"][..],
+            &["gleaner", "accounts", "writeback", "2", "maybe"],
+            &["gleaner", "accounts", "writeback", "x", "on"],
+        ] {
+            assert!(crate::cli::Cli::try_parse_from(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_writeback_command_flips_the_stored_switch_and_list_shows_it() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let paths = AppPaths::from_dirs(dir.path().join("config"), dir.path().join("data"));
+        paths.ensure_dirs().expect("dirs");
+        let db = Database::open(&paths.database_file()).expect("db");
+        let store = MailStore::new(db);
+        let account = store.insert_account(&setup_config()).expect("account");
+        let writeback = WritebackStore::new(&store);
+        assert!(!writeback.is_enabled(account.id).unwrap(), "off by default");
+
+        let command = |state| AccountsArgs {
+            command: AccountsCommand::Writeback {
+                id: account.id,
+                state,
+            },
+        };
+        run(&paths, command(Switch::On)).await.expect("on");
+        assert!(writeback.is_enabled(account.id).unwrap());
+        let on = render_account_list(&store.list_accounts().unwrap(), &[], &[account.id]);
+        assert!(on.contains("label write-back: on"), "{on}");
+
+        run(&paths, command(Switch::Off)).await.expect("off");
+        assert!(!writeback.is_enabled(account.id).unwrap());
+
+        // An unknown account is an error that points at `accounts list`.
+        let err = run(
+            &paths,
+            AccountsArgs {
+                command: AccountsCommand::Writeback {
+                    id: 999,
+                    state: Switch::On,
+                },
+            },
+        )
+        .await
+        .expect_err("unknown account");
+        assert!(err.to_string().contains("accounts list"), "{err}");
     }
 
     #[test]

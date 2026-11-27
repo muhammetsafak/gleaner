@@ -6,8 +6,9 @@
 //! policy gate ([`policy`]). Phase 07 adds triage ([`triage`]), the daily digest ([`digest`])
 //! and [`Pipeline::run_cycle`], the one call the scheduler makes. Phase 09 adds reply drafts
 //! ([`drafts`]): the AI writes a first draft, the owner edits it, and it can be stored in the
-//! account's Drafts folder. Nothing in this crate sends mail. Label write-back arrives in a
-//! later phase.
+//! account's Drafts folder. Phase 11 adds label write-back ([`writeback`]): the triage category
+//! can appear in the owner's mail client as a Gmail label or an IMAP keyword, per account and
+//! off by default. Nothing in this crate sends mail.
 //!
 //! The `it-greenmail` feature enables integration tests that need a running GreenMail server.
 
@@ -22,6 +23,7 @@ pub mod source;
 pub mod store;
 pub mod sync;
 pub mod triage;
+pub mod writeback;
 
 use std::sync::Arc;
 
@@ -40,6 +42,7 @@ pub use imap::ImapSource;
 pub use policy::{NewRule, PolicyDecision, PolicyRule, PolicyStore};
 pub use source::{
     Capabilities, Checkpoint, FetchBatch, FetchLimits, FetchedMessage, FolderInfo, MailSource,
+    WritableFolder,
 };
 pub use store::{MailStore, StoredMessage};
 pub use sync::{SyncReport, sync_account, sync_imap_account};
@@ -47,6 +50,7 @@ pub use triage::{
     Category, MAX_ATTEMPTS, Triage, TriageReport, TriageStatus, TriageStore, TriagedMessage,
     Triager,
 };
+pub use writeback::{AccountWriteback, PendingMark, WritebackStore};
 
 /// Result alias for the mail crate.
 pub type Result<T> = std::result::Result<T, Error>;
@@ -173,6 +177,8 @@ pub struct AccountCycle {
 pub struct CycleReport {
     pub accounts: Vec<AccountCycle>,
     pub triage: TriageReport,
+    /// Label write-back, one entry per account that had something to do or failed.
+    pub writeback: Vec<AccountWriteback>,
 }
 
 type Clock = Arc<dyn Fn() -> DateTime<Utc> + Send + Sync>;
@@ -183,6 +189,7 @@ pub struct Pipeline {
     triager: Triager,
     digester: Digester,
     drafter: Drafter,
+    writeback: WritebackStore,
     connector: Arc<dyn SourceConnector>,
     config: MailConfig,
     /// Serializes cycles within this process, so two callers never triage the same mail twice
@@ -228,6 +235,7 @@ impl Pipeline {
             ),
             digester: Digester::new(triage_store, policy, registry, config.clone()),
             drafter,
+            writeback: WritebackStore::new(&store),
             store,
             connector,
             config,
@@ -263,6 +271,11 @@ impl Pipeline {
         self.drafter.store()
     }
 
+    /// The per-account label write-back switch (off by default) and what was written.
+    pub fn writeback_store(&self) -> &WritebackStore {
+        &self.writeback
+    }
+
     /// The drafter itself, for callers that need to pass their own timestamp.
     pub fn drafter(&self) -> &Drafter {
         &self.drafter
@@ -284,7 +297,8 @@ impl Pipeline {
     /// provider policy to each new message before any AI call).
     ///
     /// A failing account does not stop the others, and mail that is already stored is triaged
-    /// even when every sync failed. Later phases add their steps here (label write-back).
+    /// even when every sync failed. Last comes label write-back for the accounts that turned it
+    /// on; its failures are reported in [`CycleReport::writeback`] and never fail the cycle.
     pub async fn run_cycle(&self) -> Result<CycleReport> {
         let _guard = self.cycle_lock.lock().await;
         let limits = FetchLimits::with_max_body_bytes(self.config.max_body_bytes);
@@ -325,7 +339,30 @@ impl Pipeline {
         }
 
         let triage = self.triager.run(self.now()).await?;
-        Ok(CycleReport { accounts, triage })
+
+        // Label write-back follows triage, so the marks show this cycle's classification.
+        let stamp = self
+            .now()
+            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let mut writeback = Vec::new();
+        for account in self
+            .store
+            .list_accounts()?
+            .into_iter()
+            .filter(|account| account.enabled)
+        {
+            if let Some(report) =
+                writeback::run_account(self.connector.as_ref(), &self.writeback, &account, &stamp)
+                    .await
+            {
+                writeback.push(report);
+            }
+        }
+        Ok(CycleReport {
+            accounts,
+            triage,
+            writeback,
+        })
     }
 
     /// Writes the digest of `day` (today, UTC, when `None`) from the mails triaged that day.
