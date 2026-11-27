@@ -131,14 +131,31 @@ impl MailStore {
         })
     }
 
-    /// Deletes the account with its messages, checkpoints and rules.
-    pub fn delete_account(&self, id: i64) -> Result<()> {
+    /// Deletes the account with its messages, checkpoints and rules, and every daily digest
+    /// that was written from one of its messages (a digest is shared by all accounts of a day
+    /// and provider, so another account's mail in that digest goes with it; a digest is only
+    /// rebuilt when mail is triaged again). Returns how many digests went.
+    pub fn delete_account(&self, id: i64) -> Result<usize> {
         run_db(&self.db, |conn| {
-            let removed = conn.execute("DELETE FROM mail_accounts WHERE id = ?1", [id])?;
-            if removed == 0 {
+            let tx = conn.transaction()?;
+            let exists: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM mail_accounts WHERE id = ?1",
+                [id],
+                |row| row.get(0),
+            )?;
+            if exists == 0 {
                 return Err(Error::AccountNotFound(id));
             }
-            Ok(())
+            // Before the cascade: the digests name messages by id.
+            let digests = tx.execute(
+                "DELETE FROM mail_digests WHERE EXISTS (
+                     SELECT 1 FROM json_each(mail_digests.message_ids) AS ids
+                     WHERE ids.value IN (SELECT id FROM mail_messages WHERE account_id = ?1))",
+                [id],
+            )?;
+            tx.execute("DELETE FROM mail_accounts WHERE id = ?1", [id])?;
+            tx.commit()?;
+            Ok(digests)
         })
     }
 

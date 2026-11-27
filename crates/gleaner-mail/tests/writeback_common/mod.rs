@@ -45,6 +45,8 @@ pub struct Server {
     pub fail_adds: bool,
     /// `remove_label` / `set_flag(.., false)` fail with an IMAP error while set.
     pub fail_removes: bool,
+    /// `remove_label` / `set_flag(.., false)` fail with a lost connection while set.
+    pub drop_connection_on_removes: bool,
 }
 
 impl Server {
@@ -75,6 +77,7 @@ impl Server {
             max_connects: usize::MAX,
             fail_adds: false,
             fail_removes: false,
+            drop_connection_on_removes: false,
         }
     }
 
@@ -193,6 +196,9 @@ impl MailSource for FakeSource {
 
     async fn remove_label(&mut self, folder: &str, uid: u32, label: &str) -> Result<()> {
         let mut server = self.0.lock().unwrap();
+        if server.drop_connection_on_removes {
+            return Err(Error::Connection("connection reset".to_owned()));
+        }
         if server.fail_removes {
             return Err(Error::Imap("no such label".to_owned()));
         }
@@ -204,6 +210,9 @@ impl MailSource for FakeSource {
 
     async fn set_flag(&mut self, folder: &str, uid: u32, flag: &str, on: bool) -> Result<()> {
         let mut server = self.0.lock().unwrap();
+        if !on && server.drop_connection_on_removes {
+            return Err(Error::Connection("connection reset".to_owned()));
+        }
         if (on && server.fail_adds) || (!on && server.fail_removes) {
             return Err(Error::Imap("STORE was rejected".to_owned()));
         }

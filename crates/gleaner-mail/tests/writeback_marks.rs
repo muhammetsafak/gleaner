@@ -15,9 +15,11 @@ fn store(env: &Env) -> WritebackStore {
     WritebackStore::new(&env.mail)
 }
 
-/// One triaged message in INBOX, with write-back switched on.
+/// One triaged message in INBOX, with write-back switched on. The account allows the `fake`
+/// provider: mail no provider may see gets no mark (ADR-008).
 fn one_message(category: Category) -> (Env, WritebackStore, i64) {
     let mut env = Env::new();
+    env.allow_all(&["fake"]);
     let message = env.add(spec("boss@example.com", "Hello", "body"));
     triage_as(&env, message.id, category);
     let store = store(&env);
@@ -328,6 +330,7 @@ fn writeback_ignores_messages_whose_uid_validity_is_stale_in_the_database() {
 #[test]
 fn writeback_only_considers_finished_triage() {
     let mut env = Env::new();
+    env.allow_all(&["fake"]);
     let untriaged = env.add(spec("a@example.com", "one", "b"));
     let failed = env.add(spec("b@example.com", "two", "b"));
     let done = env.add(spec("c@example.com", "three", "b"));
@@ -400,6 +403,7 @@ async fn writeback_a_failing_old_label_removal_does_not_block_the_new_label() {
 #[tokio::test]
 async fn writeback_per_cycle_cap_leaves_the_rest_for_later() {
     let mut env = Env::new();
+    env.allow_all(&["fake"]);
     for n in 0..(MAX_WRITES_PER_CYCLE + 5) {
         let message = env.add(spec("a@example.com", &format!("mail {n}"), "b"));
         triage_as(&env, message.id, Category::Info);
@@ -545,4 +549,287 @@ fn writeback_settings_and_marks_go_with_the_account() {
         .expect("count");
     assert_eq!(leftovers, 0);
     assert!(!store.is_enabled(env.account.id).unwrap());
+}
+
+// --- ADR-008: mail no provider may process any more carries no mark ---
+
+/// Two triaged mails from different senders; the account allows the `fake` provider.
+fn two_senders() -> (Env, WritebackStore, i64, i64) {
+    let mut env = Env::new();
+    env.allow_all(&["fake"]);
+    let hr = env.add(spec("hr@example.com", "Contract", "body"));
+    let boss = env.add(spec("boss@example.com", "Hello", "body"));
+    triage_as(&env, hr.id, Category::Urgent);
+    triage_as(&env, boss.id, Category::Today);
+    let store = store(&env);
+    store.set_enabled(env.account.id, true).expect("enable");
+    (env, store, hr.id, boss.id)
+}
+
+#[tokio::test]
+async fn writeback_a_mail_blocked_after_triage_gets_no_label() {
+    let (env, store, hr, boss) = two_senders();
+    // The sender rule arrives after triage and before the first write-back.
+    env.rule_for_sender("hr@example.com", &[]);
+
+    let pending = store.pending(env.account.id).unwrap();
+    assert_eq!(pending.len(), 1, "only the allowed mail is pending");
+    assert_eq!(pending[0].message_id, boss);
+
+    let server = FakeServer::new(Server::gmail());
+    let report = run(&env, &store, &server).await;
+
+    assert_eq!((report.written, report.removed, report.failed), (1, 0, 0));
+    assert_eq!(
+        server.writes(),
+        vec![Op::SetLabel(
+            "INBOX".to_owned(),
+            2,
+            "Gleaner/Today".to_owned()
+        )],
+        "nothing is written for the blocked mail"
+    );
+    assert_eq!(store.applied(hr).unwrap(), None);
+    assert!(store.pending(env.account.id).unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn writeback_a_blocked_mail_alone_does_not_even_cause_a_connection() {
+    let env = Env::new();
+    let server = FakeServer::new(Server::gmail());
+    let pipeline = pipeline(&env, &server, "urgent");
+
+    // Cycle 1 syncs and triages the mail with write-back off.
+    pipeline.run_cycle().await.expect("cycle");
+    // The sender is blocked, then write-back is switched on.
+    env.rule_for_sender("boss@example.com", &[]);
+    pipeline
+        .writeback_store()
+        .set_enabled(env.account.id, true)
+        .expect("enable");
+    server.clear_ops();
+    let connects = server.connects();
+
+    let report = pipeline.run_cycle().await.expect("cycle with write-back");
+
+    assert!(report.writeback.is_empty(), "{report:?}");
+    assert_eq!(server.connects(), connects + 1, "only the sync connected");
+    assert!(server.writes().is_empty(), "{:?}", server.ops());
+}
+
+#[tokio::test]
+async fn writeback_a_gmail_label_is_removed_when_the_mail_becomes_blocked() {
+    let (env, store, hr, boss) = two_senders();
+    let server = FakeServer::new(Server::gmail());
+    run(&env, &store, &server).await;
+    assert_eq!(store.applied(hr).unwrap(), Some(Category::Urgent));
+    server.clear_ops();
+
+    env.rule_for_sender("hr@example.com", &[]);
+    let pending = store.pending(env.account.id).unwrap();
+    assert_eq!(pending.len(), 1);
+    assert!(pending[0].blocked);
+    assert_eq!(pending[0].applied, Some(Category::Urgent));
+    let report = run(&env, &store, &server).await;
+
+    assert_eq!((report.written, report.removed, report.failed), (0, 1, 0));
+    assert_eq!(
+        server.writes(),
+        vec![Op::RemoveLabel(
+            "INBOX".to_owned(),
+            1,
+            "Gleaner/Urgent".to_owned()
+        )]
+    );
+    assert_eq!(store.applied(hr).unwrap(), None);
+    assert_eq!(
+        store.applied(boss).unwrap(),
+        Some(Category::Today),
+        "the allowed mail keeps its label"
+    );
+    assert!(store.pending(env.account.id).unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn writeback_an_imap_keyword_is_removed_and_written_again_when_allowed_again() {
+    let (env, store, hr, _) = two_senders();
+    let server = FakeServer::new(Server::imap());
+    run(&env, &store, &server).await;
+    server.clear_ops();
+
+    env.rule_for_sender("hr@example.com", &[]);
+    let report = run(&env, &store, &server).await;
+    assert_eq!(report.removed, 1);
+    assert_eq!(
+        server.writes(),
+        vec![Op::SetFlag(
+            "INBOX".to_owned(),
+            1,
+            "Gleaner-Urgent".to_owned(),
+            false
+        )]
+    );
+    assert_eq!(store.applied(hr).unwrap(), None);
+
+    // A blocked mail stays quiet on later passes.
+    server.clear_ops();
+    assert!(store.pending(env.account.id).unwrap().is_empty());
+
+    // Allowed again: the mark is written afresh.
+    env.rule_for_sender("hr@example.com", &["fake"]);
+    let report = run(&env, &store, &server).await;
+    assert_eq!((report.written, report.removed), (1, 0));
+    assert_eq!(
+        server.writes(),
+        vec![Op::SetFlag(
+            "INBOX".to_owned(),
+            1,
+            "Gleaner-Urgent".to_owned(),
+            true
+        )]
+    );
+    assert_eq!(store.applied(hr).unwrap(), Some(Category::Urgent));
+}
+
+#[tokio::test]
+async fn writeback_a_removal_cut_off_by_a_lost_connection_stays_on_record_and_is_retried() {
+    let (env, store, hr, _) = two_senders();
+    let server = FakeServer::new(Server::gmail());
+    run(&env, &store, &server).await;
+    server.clear_ops();
+    server.with(|s| s.drop_connection_on_removes = true);
+    env.rule_for_sender("hr@example.com", &[]);
+
+    let report = run(&env, &store, &server).await;
+
+    assert_eq!((report.removed, report.failed), (0, 1));
+    assert!(report.error.is_some());
+    assert_eq!(
+        store.applied(hr).unwrap(),
+        Some(Category::Urgent),
+        "the label may still be on the server, so it is still on record"
+    );
+    assert_eq!(store.pending(env.account.id).unwrap().len(), 1);
+
+    server.with(|s| s.drop_connection_on_removes = false);
+    let report = run(&env, &store, &server).await;
+    assert_eq!((report.removed, report.failed), (1, 0));
+    assert_eq!(store.applied(hr).unwrap(), None);
+    assert!(store.pending(env.account.id).unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn writeback_a_rule_that_arrives_while_the_cycle_runs_is_honoured() {
+    let (env, store, hr, _) = two_senders();
+    let pending = store.pending(env.account.id).unwrap();
+    assert_eq!(pending.len(), 2, "both mails looked allowed");
+
+    // The owner blocks the sender after `pending` was read and before the writes.
+    env.rule_for_sender("hr@example.com", &[]);
+    let server = FakeServer::new(Server::gmail());
+    let mut source = server.source();
+    let report = apply_marks(source.as_mut(), &store, env.account.id, &pending, NOW).await;
+
+    assert_eq!((report.written, report.failed), (1, 0));
+    assert_eq!(
+        server.writes(),
+        vec![Op::SetLabel(
+            "INBOX".to_owned(),
+            2,
+            "Gleaner/Today".to_owned()
+        )]
+    );
+    assert_eq!(store.applied(hr).unwrap(), None);
+}
+
+#[tokio::test]
+async fn writeback_a_mark_the_server_says_is_gone_does_not_block_the_rest_of_the_folder() {
+    let (env, store, hr, boss) = two_senders();
+    let server = FakeServer::new(Server::gmail());
+    run(&env, &store, &server).await;
+    server.clear_ops();
+
+    // The owner removed the label by hand and the server refuses to remove it again; the
+    // sender is blocked, and a later mail of the folder (higher UID) needs a new mark.
+    server.with(|s| s.fail_removes = true);
+    env.rule_for_sender("hr@example.com", &[]);
+    triage_as(&env, boss, Category::Info);
+
+    let report = run(&env, &store, &server).await;
+
+    assert_eq!(
+        (report.removed, report.written, report.failed),
+        (1, 1, 0),
+        "{report:?}"
+    );
+    assert_eq!(store.applied(hr).unwrap(), None, "no longer on record");
+    assert_eq!(store.applied(boss).unwrap(), Some(Category::Info));
+    assert!(store.pending(env.account.id).unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn writeback_a_message_removed_with_its_account_during_the_cycle_is_left_alone() {
+    let (env, store, _, _) = two_senders();
+    let server = FakeServer::new(Server::gmail());
+    run(&env, &store, &server).await;
+    server.clear_ops();
+    env.rule_for_sender("hr@example.com", &[]);
+    triage_as(&env, 2, Category::Noise);
+    let pending = store.pending(env.account.id).unwrap();
+    assert_eq!(pending.len(), 2, "one removal and one rewrite are pending");
+
+    // `gleaner accounts remove` runs in another terminal after `pending` was read.
+    env.mail.delete_account(env.account.id).expect("delete");
+    let mut source = server.source();
+    let report = apply_marks(source.as_mut(), &store, env.account.id, &pending, NOW).await;
+
+    assert!(server.writes().is_empty(), "{:?}", server.writes());
+    assert_eq!((report.written, report.removed, report.failed), (0, 0, 0));
+}
+
+#[test]
+fn writeback_pending_follows_the_rules_for_many_senders_in_one_pass() {
+    let mut env = Env::new();
+    env.allow_all(&["fake"]);
+    // 60 senders on 3 domains; two are blocked, one of them with an exact allow on top.
+    let mut by_domain = std::collections::HashMap::new();
+    for n in 0..60 {
+        let domain = ["blocked.example", "open.example", "mixed.example"][n % 3];
+        let sender = format!("user{n}@{domain}");
+        let message = env.add(spec(&sender, &format!("mail {n}"), "body"));
+        triage_as(&env, message.id, Category::Info);
+        by_domain.insert(message.id, domain);
+    }
+    env.rule_for_sender("@blocked.example", &[]);
+    env.rule_for_sender("@mixed.example", &[]);
+    env.rule_for_sender("user2@mixed.example", &["fake"]);
+    let store = store(&env);
+    store.set_enabled(env.account.id, true).expect("enable");
+
+    let pending = store.pending(env.account.id).unwrap();
+
+    // Nothing was written yet, so only mail that may be processed is pending: all of
+    // open.example. An explicit block of a domain wins over a narrower allow (ADR-008), so the
+    // exact exception on mixed.example opens nothing.
+    assert_eq!(pending.len(), 20);
+    assert!(pending.iter().all(|mark| !mark.blocked));
+    assert!(
+        pending
+            .iter()
+            .all(|mark| by_domain[&mark.message_id] == "open.example")
+    );
+    // The same answers as the per-mail policy lookup.
+    for message in env.mail.list_messages(env.account.id, 100).unwrap() {
+        let allowed = env
+            .policy
+            .evaluate(env.account.id, &message.from_addr, &message.folder)
+            .unwrap()
+            .is_allowed();
+        assert_eq!(
+            pending.iter().any(|mark| mark.message_id == message.id),
+            allowed,
+            "{}",
+            message.from_addr
+        );
+    }
 }

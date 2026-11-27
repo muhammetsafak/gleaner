@@ -272,12 +272,19 @@ pub fn add_account(
     Ok(account)
 }
 
-/// Removes an account, its messages and rules, and its stored secrets.
-pub fn remove_account(store: &MailStore, secrets: &Secrets, account_id: i64) -> Result<()> {
-    store.delete_account(account_id)?;
+/// Removes an account, its messages and rules, the daily digests written from its mail, and
+/// its stored secrets. Returns how many digests were removed.
+///
+/// The secrets go first: if the secret store fails, the account is still there and the removal
+/// can simply be run again. The other way round a failing keyring would leave a password
+/// behind that nothing points to any more. Removing an absent secret is not an error.
+pub fn remove_account(store: &MailStore, secrets: &Secrets, account_id: i64) -> Result<usize> {
+    if store.get_account(account_id)?.is_none() {
+        return Err(Error::AccountNotFound(account_id));
+    }
     secrets.delete(&keys::account_password(account_id))?;
     secrets.delete(&keys::account_refresh_token(account_id))?;
-    Ok(())
+    store.delete_account(account_id)
 }
 
 #[cfg(test)]
@@ -476,6 +483,82 @@ pub(crate) mod tests {
             load_credentials(&oauth, &secrets),
             Err(Error::Unsupported(_))
         ));
+    }
+
+    /// A secret store whose `delete` fails while `broken` is set.
+    struct FlakyBackend {
+        inner: Secrets,
+        broken: std::sync::atomic::AtomicBool,
+    }
+
+    impl gleaner_core::secrets::SecretBackend for FlakyBackend {
+        fn set(&self, key: &str, value: &str) -> gleaner_core::Result<()> {
+            self.inner.set(key, value)
+        }
+        fn get(&self, key: &str) -> gleaner_core::Result<Option<String>> {
+            self.inner.get(key)
+        }
+        fn delete(&self, key: &str) -> gleaner_core::Result<()> {
+            if self.broken.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(gleaner_core::Error::Secrets("keyring is locked".to_owned()));
+            }
+            self.inner.delete(key)
+        }
+    }
+
+    #[test]
+    fn a_failing_keyring_keeps_the_account_so_the_removal_can_be_repeated() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let db = gleaner_core::Database::open_in_memory().expect("db");
+        let store = MailStore::new(db);
+        let backend = Arc::new(FlakyBackend {
+            inner: Secrets::in_memory(),
+            broken: AtomicBool::new(false),
+        });
+        let secrets = Secrets::with_backend(backend.clone());
+        let account = add_account(&store, &secrets, sample(), "pw").expect("add");
+
+        backend.broken.store(true, Ordering::SeqCst);
+        remove_account(&store, &secrets, account.id).expect_err("keyring is locked");
+        assert!(
+            store.get_account(account.id).expect("get").is_some(),
+            "the account stays so the removal can be run again"
+        );
+        assert!(
+            secrets
+                .get(&keys::account_password(account.id))
+                .unwrap()
+                .is_some()
+        );
+
+        backend.broken.store(false, Ordering::SeqCst);
+        remove_account(&store, &secrets, account.id).expect("second try");
+        assert!(store.get_account(account.id).expect("get").is_none());
+        assert_eq!(
+            secrets.get(&keys::account_password(account.id)).unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn removing_an_unknown_account_touches_no_secret() {
+        let db = gleaner_core::Database::open_in_memory().expect("db");
+        let store = MailStore::new(db);
+        let secrets = Secrets::in_memory();
+        secrets
+            .set(&keys::account_password(42), "orphan-pw")
+            .unwrap();
+
+        assert!(matches!(
+            remove_account(&store, &secrets, 42),
+            Err(Error::AccountNotFound(42))
+        ));
+        assert_eq!(
+            secrets.get(&keys::account_password(42)).unwrap(),
+            Some("orphan-pw".to_owned())
+        );
     }
 
     #[test]

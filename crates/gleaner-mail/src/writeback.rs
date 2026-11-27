@@ -14,13 +14,23 @@
 //! * **Reclassification replaces the mark.** What was written last is remembered per message
 //!   (`mail_writeback`), so a changed category removes exactly the old mark and unchanged mail
 //!   is not written twice.
+//! * **Blocked mail carries no mark (ADR-008).** Before a mark is written the *current*
+//!   [`PolicyStore::evaluate`] decision is consulted. A mail that no provider may process any
+//!   more (a sender rule was added after triage, say) gets no new mark, and a Gleaner label or
+//!   keyword written earlier is removed again, because the mark is derived from an AI result.
+//!   The record of the mark is dropped once the server accepted the removal or said the mark
+//!   is not there (an `IMAP` error, as when the owner removed it by hand); a lost connection
+//!   keeps the record, so that removal is retried next cycle.
 //! * Nothing here reads, moves, deletes or sends mail; the only commands are `STORE`s of the
 //!   marks above.
+
+use std::collections::HashMap;
 
 use rusqlite::{OptionalExtension, params};
 
 use gleaner_core::Database;
 
+use crate::policy::{PolicyStore, evaluate_rules};
 use crate::source::MailSource;
 use crate::store::MailStore;
 use crate::triage::Category;
@@ -91,29 +101,35 @@ pub fn flags_query(add: bool, flag: &str) -> Result<String> {
     ))
 }
 
-/// A triaged message whose mark on the server is missing or out of date.
+/// A message whose mark on the server is missing, out of date, or must go.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PendingMark {
     pub message_id: i64,
     pub folder: String,
     pub uid: u32,
     pub uid_validity: u32,
-    /// The category the mark should show.
+    /// The category the mark should show. For a [`blocked`](Self::blocked) message it is only
+    /// the classification the stored row is about: nothing is written for it.
     pub category: Category,
     /// The category Gleaner wrote last, if it ever did.
     pub applied: Option<Category>,
+    /// No AI provider may process the message any more (ADR-008): its mark is removed, not
+    /// written.
+    pub blocked: bool,
 }
 
 /// Persistence of the write-back switch and of what was written.
 #[derive(Clone)]
 pub struct WritebackStore {
     db: Database,
+    policy: PolicyStore,
 }
 
 impl WritebackStore {
     pub fn new(store: &MailStore) -> Self {
         Self {
             db: store.database().clone(),
+            policy: PolicyStore::new(store.database().clone()),
         }
     }
 
@@ -171,7 +187,12 @@ impl WritebackStore {
         })
     }
 
-    /// Triaged messages of the account whose mark must be written, folder by folder.
+    /// Messages of the account whose mark must be written or removed, folder by folder.
+    ///
+    /// A message the policy allows to no provider *now* ([`PolicyStore::evaluate`]) never
+    /// yields a write; it is listed (with [`PendingMark::blocked`]) only while a mark of
+    /// Gleaner's is still on the server. Every other triaged message is listed when its mark
+    /// is missing or out of date.
     ///
     /// Only messages whose `uid_validity` equals the folder's current checkpoint count: after a
     /// `UIDVALIDITY` change, rows the handover could not match keep the old value and their
@@ -179,18 +200,28 @@ impl WritebackStore {
     pub fn pending(&self, account_id: i64) -> Result<Vec<PendingMark>> {
         let rows = run_db(&self.db, |conn| {
             let mut stmt = conn.prepare(
-                "SELECT m.id, m.folder, m.uid, m.uid_validity, t.category, w.written_category
-                 FROM mail_messages m
-                 JOIN mail_triage t
-                   ON t.message_id = m.id AND t.status = 'done' AND t.category IS NOT NULL
-                 JOIN mail_folder_state f
-                   ON f.account_id = m.account_id AND f.folder = m.folder
-                  AND f.uid_validity = m.uid_validity
-                 LEFT JOIN mail_writeback w ON w.message_id = m.id
-                 WHERE m.account_id = ?1
-                   AND (w.message_id IS NULL OR w.category <> t.category
-                        OR w.uid <> m.uid OR w.uid_validity <> m.uid_validity)
-                 ORDER BY m.folder, m.uid",
+                "SELECT id, folder, uid, uid_validity, from_addr, category, written_category,
+                        stale
+                 FROM (
+                     SELECT m.id, m.folder, m.uid, m.uid_validity, m.from_addr,
+                            t.category, w.written_category,
+                            (t.category IS NOT NULL
+                             AND (w.message_id IS NULL OR w.category <> t.category
+                                  OR w.uid <> m.uid OR w.uid_validity <> m.uid_validity))
+                                AS stale,
+                            (w.written_category IS NOT NULL AND w.status = 'applied')
+                                AS removable
+                     FROM mail_messages m
+                     JOIN mail_folder_state f
+                       ON f.account_id = m.account_id AND f.folder = m.folder
+                      AND f.uid_validity = m.uid_validity
+                     LEFT JOIN mail_triage t
+                       ON t.message_id = m.id AND t.status = 'done' AND t.category IS NOT NULL
+                     LEFT JOIN mail_writeback w ON w.message_id = m.id
+                     WHERE m.account_id = ?1
+                 )
+                 WHERE stale OR removable
+                 ORDER BY folder, uid",
             )?;
             let rows = stmt
                 .query_map([account_id], |row| {
@@ -201,25 +232,92 @@ impl WritebackStore {
                         row.get::<_, u32>(3)?,
                         row.get::<_, String>(4)?,
                         row.get::<_, Option<String>>(5)?,
+                        row.get::<_, Option<String>>(6)?,
+                        row.get::<_, bool>(7)?,
                     ))
                 })?
                 .collect::<std::result::Result<Vec<_>, _>>()?;
             Ok(rows)
         })?;
-        rows.into_iter()
-            .map(
-                |(message_id, folder, uid, uid_validity, category, applied)| {
-                    Ok(PendingMark {
+
+        // One read of the account's rules for the whole pass; each (folder, sender) pair is
+        // evaluated once, because many messages share both.
+        let rules = self.policy.list_rules(Some(account_id))?;
+        let mut allowed: HashMap<(String, String), bool> = HashMap::new();
+        let mut pending = Vec::new();
+        for (message_id, folder, uid, uid_validity, sender, category, written, stale) in rows {
+            let category: Option<Category> = category.map(|value| value.parse()).transpose()?;
+            let applied: Option<Category> = written.map(|value| value.parse()).transpose()?;
+            let key = (folder.clone(), sender.clone());
+            let is_allowed = match allowed.get(&key) {
+                Some(is_allowed) => *is_allowed,
+                None => {
+                    let is_allowed = evaluate_rules(&rules, &sender, &folder).is_allowed();
+                    allowed.insert(key, is_allowed);
+                    is_allowed
+                }
+            };
+            if !is_allowed {
+                // Nothing is written; a mark that is still on the server has to go.
+                if let Some(old) = applied {
+                    pending.push(PendingMark {
                         message_id,
                         folder,
                         uid,
                         uid_validity,
-                        category: category.parse()?,
-                        applied: applied.map(|value| value.parse()).transpose()?,
-                    })
-                },
-            )
-            .collect()
+                        category: category.unwrap_or(old),
+                        applied,
+                        blocked: true,
+                    });
+                }
+            } else if let (true, Some(category)) = (stale, category) {
+                pending.push(PendingMark {
+                    message_id,
+                    folder,
+                    uid,
+                    uid_validity,
+                    category,
+                    applied,
+                    blocked: false,
+                });
+            }
+        }
+        Ok(pending)
+    }
+
+    /// Whether no provider may process the message under the policy as it is right now, or
+    /// `None` when the message no longer exists (its account was removed meanwhile).
+    fn is_blocked(&self, message_id: i64) -> Result<Option<bool>> {
+        let row: Option<(i64, String, String)> = run_db(&self.db, |conn| {
+            Ok(conn
+                .query_row(
+                    "SELECT account_id, from_addr, folder FROM mail_messages WHERE id = ?1",
+                    [message_id],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .optional()?)
+        })?;
+        match row {
+            Some((account_id, sender, folder)) => Ok(Some(
+                !self
+                    .policy
+                    .evaluate(account_id, &sender, &folder)?
+                    .is_allowed(),
+            )),
+            None => Ok(None),
+        }
+    }
+
+    /// Forgets the mark of a message once it was removed from the server. A message that is
+    /// allowed again later therefore counts as unmarked and gets its mark written afresh.
+    fn forget(&self, message_id: i64) -> Result<()> {
+        run_db(&self.db, |conn| {
+            conn.execute(
+                "DELETE FROM mail_writeback WHERE message_id = ?1",
+                [message_id],
+            )?;
+            Ok(())
+        })
     }
 
     /// The category Gleaner last wrote onto the message and that is still there, if any. A
@@ -284,6 +382,8 @@ pub struct AccountWriteback {
     pub account_id: i64,
     /// Messages whose mark was written.
     pub written: u32,
+    /// Messages whose mark was removed because no AI provider may process them any more.
+    pub removed: u32,
     /// Messages left alone on purpose: the server cannot take the mark, or the folder's
     /// `UIDVALIDITY` changed since the last sync.
     pub skipped: u32,
@@ -291,6 +391,13 @@ pub struct AccountWriteback {
     pub failed: u32,
     /// The first error, without any mail content.
     pub error: Option<String>,
+}
+
+impl AccountWriteback {
+    /// Writes and removals share the per-cycle budget.
+    fn at_cap(&self) -> bool {
+        self.written + self.removed >= MAX_WRITES_PER_CYCLE
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -323,7 +430,7 @@ pub async fn apply_marks(
     };
 
     for folder_marks in pending.chunk_by(|a, b| a.folder == b.folder) {
-        if report.written >= MAX_WRITES_PER_CYCLE {
+        if report.at_cap() {
             break;
         }
         let folder = folder_marks[0].folder.as_str();
@@ -355,8 +462,60 @@ pub async fn apply_marks(
                 report.skipped += 1;
                 continue;
             }
-            if report.written >= MAX_WRITES_PER_CYCLE {
+            if report.at_cap() {
                 break;
+            }
+            // The policy may have changed since `pending` was computed (the owner edits rules
+            // while a cycle runs), so it is asked again right before anything is written.
+            let blocked = match store.is_blocked(mark.message_id) {
+                Ok(Some(blocked)) => mark.blocked || blocked,
+                // Gone since `pending` was read (the account was removed): the server is not
+                // touched for it, neither to write nor to remove.
+                Ok(None) => continue,
+                Err(error) => {
+                    report.failed += (folder_marks.len() - index) as u32;
+                    report.error.get_or_insert(error.to_string());
+                    return report;
+                }
+            };
+            if blocked {
+                let Some(old) = mark.applied else {
+                    continue; // nothing of ours on the server, nothing to remove
+                };
+                let removed = match remove_mark(source, style, mark, old).await {
+                    // The mark is not there (the owner removed it by hand), which some servers
+                    // answer with an error: the goal is reached. Giving up on the record here
+                    // would block every later mail of the folder for good.
+                    Err(Error::Imap(message)) => {
+                        tracing::debug!(uid = mark.uid, "removing the mark failed: {message}");
+                        Ok(())
+                    }
+                    other => other,
+                };
+                match removed {
+                    Ok(()) => match store.forget(mark.message_id) {
+                        Ok(()) => report.removed += 1,
+                        Err(error) => {
+                            report.failed += 1;
+                            report.error.get_or_insert(error.to_string());
+                            return report;
+                        }
+                    },
+                    Err(Error::Unsupported(_)) => {
+                        skip(store, &folder_marks[index..], now, &mut report);
+                        break;
+                    }
+                    Err(error) => {
+                        // The connection is the problem, not the mark: it stays on record
+                        // and the removal is tried again next cycle.
+                        let remaining = (folder_marks.len() - index) as u32;
+                        if fail_folder(&mut report, remaining, &error) {
+                            return report;
+                        }
+                        break;
+                    }
+                }
+                continue;
             }
             match write_mark(source, style, mark).await {
                 Ok(()) => match store.record_applied(mark, now) {
@@ -405,20 +564,35 @@ fn fail_folder(report: &mut AccountWriteback, count: u32, error: &Error) -> bool
     matches!(error, Error::Connection(_) | Error::Tls(_) | Error::Auth(_))
 }
 
+/// Removes the mark of `category` from the message on the server.
+async fn remove_mark(
+    source: &mut dyn MailSource,
+    style: Style,
+    mark: &PendingMark,
+    category: Category,
+) -> Result<()> {
+    let folder = mark.folder.as_str();
+    match style {
+        Style::GmailLabels => {
+            source
+                .remove_label(folder, mark.uid, label_for(category))
+                .await
+        }
+        Style::Keywords => {
+            source
+                .set_flag(folder, mark.uid, keyword_for(category), false)
+                .await
+        }
+    }
+}
+
 /// Replaces the old mark (if the category changed) with the new one on the server.
 async fn write_mark(source: &mut dyn MailSource, style: Style, mark: &PendingMark) -> Result<()> {
     let folder = mark.folder.as_str();
     if let Some(old) = mark.applied.filter(|old| *old != mark.category) {
         // Best effort: the old mark may be gone already (the owner removed it), which some
         // servers answer with an error. A lost connection still surfaces at the next command.
-        let removed = match style {
-            Style::GmailLabels => source.remove_label(folder, mark.uid, label_for(old)).await,
-            Style::Keywords => {
-                source
-                    .set_flag(folder, mark.uid, keyword_for(old), false)
-                    .await
-            }
-        };
+        let removed = remove_mark(source, style, mark, old).await;
         match removed {
             Err(Error::Imap(message)) => {
                 tracing::debug!(uid = mark.uid, "removing the old mark failed: {message}");

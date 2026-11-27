@@ -6,7 +6,7 @@ use std::io::{BufRead, IsTerminal, Write};
 use anyhow::{Context, bail};
 use clap::{Args, Subcommand, ValueEnum};
 use gleaner_core::{AppPaths, Config, Database, Secrets};
-use gleaner_mail::account::{add_account, load_credentials};
+use gleaner_mail::account::{add_account, load_credentials, remove_account};
 use gleaner_mail::sync::sync_imap_account;
 use gleaner_mail::{
     Account, AccountConfig, AuthMethod, FetchLimits, ImapSource, MailSource, MailStore, NewRule,
@@ -27,6 +27,26 @@ pub enum AccountsCommand {
     Add(AddArgs),
     /// List configured accounts.
     List,
+    /// Remove an account and everything Gleaner stored for it.
+    ///
+    /// Deletes the account, its messages, triage results, drafts, label write-back records and
+    /// rules from the local database, and its password and OAuth token from the OS keyring.
+    ///
+    /// Daily digests that include any of its mail are deleted too. A digest is shared by all
+    /// accounts, so other accounts' mail of those days loses its summary as well. Today's
+    /// digest is rebuilt from the remaining accounts only once new mail of theirs is triaged
+    /// (a running `gleaner serve` is not told about the removal); summaries of earlier days
+    /// are gone for good.
+    ///
+    /// The mailbox itself is not touched: labels and keywords Gleaner wrote earlier and drafts
+    /// it saved stay on the server.
+    Remove {
+        /// Account ID as shown by `accounts list`.
+        id: i64,
+        /// Do not ask for confirmation.
+        #[arg(long, short = 'y')]
+        yes: bool,
+    },
     /// Test the connection of an account.
     Test {
         /// Account ID as shown by `accounts list`.
@@ -48,7 +68,9 @@ pub enum AccountsCommand {
     ///
     /// On Gmail the category becomes a `Gleaner/<Category>` label; on other IMAP servers it
     /// becomes a `Gleaner-<Category>` keyword where the server allows keywords. Off by default.
-    /// Turning it off leaves marks that are already there untouched.
+    /// Turning it off leaves marks that are already there untouched. Mail that no AI provider
+    /// may process (see `accounts allow`) never gets a mark, and a mark it already carries is
+    /// removed.
     Writeback {
         /// Account ID as shown by `accounts list`.
         id: i64,
@@ -126,6 +148,18 @@ pub async fn run(paths: &AppPaths, args: AccountsArgs) -> anyhow::Result<()> {
             print!("{}", render_account_list(&accounts, &rules, &writeback_on));
             Ok(())
         }
+        AccountsCommand::Remove { id, yes } => {
+            let account = require_account(&store, id)?;
+            if !yes && !confirm_removal(&account, std::io::stdin().is_terminal())? {
+                println!("account {id} was not removed");
+                return Ok(());
+            }
+            println!(
+                "{}",
+                remove_with_secrets(&store, &Secrets::keyring(), &account)?
+            );
+            Ok(())
+        }
         AccountsCommand::Test { id } => {
             let account = require_account(&store, id)?;
             println!("{}", test_connection(&account, &Secrets::keyring()).await?);
@@ -178,6 +212,51 @@ fn set_writeback(store: &WritebackStore, id: i64, state: Switch) -> anyhow::Resu
     } else {
         format!("account {id}: no more labels will be written; marks already in the mailbox stay")
     })
+}
+
+/// Deletes the account with all its local data, the daily digests that include its mail and
+/// its keyring entries; returns the report. A missing keyring entry is not an error. A failing
+/// keyring leaves the account in place, so the command can be run again.
+fn remove_with_secrets(
+    store: &MailStore,
+    secrets: &Secrets,
+    account: &Account,
+) -> anyhow::Result<String> {
+    let messages = store.count_messages(account.id)?;
+    let digests = remove_account(store, secrets, account.id).with_context(|| {
+        format!(
+            "account {} was not removed; fix the problem and run the command again",
+            account.id
+        )
+    })?;
+    Ok(format!(
+        "removed account {} ({}) with {messages} stored message(s), {digests} daily digest(s) \
+         and its saved credentials. Labels, keywords and drafts Gleaner already put into the \
+         mailbox are still there.",
+        account.id, account.config.name
+    ))
+}
+
+/// Asks on the terminal whether to remove `account`. Only `y` / `yes` confirms. Without a
+/// terminal nothing can be asked, so it is refused and `--yes` is named.
+fn confirm_removal(account: &Account, interactive: bool) -> anyhow::Result<bool> {
+    if !interactive {
+        bail!(
+            "not removing account {} without confirmation; pass --yes",
+            account.id
+        );
+    }
+    eprint!(
+        "Remove account {} ({}, {}) and all mail data stored for it, including the daily \
+         digests that cover its mail? The mailbox itself is not touched. [y/N]: ",
+        account.id, account.config.name, account.config.email
+    );
+    std::io::stderr().flush().ok();
+    Ok(is_yes(&read_line()?))
+}
+
+fn is_yes(answer: &str) -> bool {
+    matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes")
 }
 
 fn require_account(store: &MailStore, id: i64) -> anyhow::Result<Account> {
@@ -511,6 +590,7 @@ fn set_echo(_on: bool) -> bool {
 mod tests {
     use super::*;
     use gleaner_core::Database;
+    use gleaner_core::secrets::keys;
 
     fn setup_config() -> AccountConfig {
         AccountConfig {
@@ -595,6 +675,277 @@ mod tests {
             text.contains("allowed: local (+1 narrower rule(s))"),
             "{text}"
         );
+    }
+
+    #[test]
+    fn only_yes_confirms_a_removal() {
+        for yes in ["y", "Y", "yes", " YES \n"] {
+            assert!(is_yes(yes), "{yes:?}");
+        }
+        for no in ["", "n", "no", "yep", "ye", "1"] {
+            assert!(!is_yes(no), "{no:?}");
+        }
+    }
+
+    #[test]
+    fn removal_without_a_terminal_and_without_yes_is_refused() {
+        let (_store, _policy, account) = setup();
+        let err = confirm_removal(&account, false).expect_err("refused");
+        assert!(err.to_string().contains("--yes"), "{err}");
+    }
+
+    #[test]
+    fn remove_command_parses_with_and_without_yes() {
+        use clap::Parser;
+        let parse = |args: &[&str]| {
+            let cli = crate::cli::Cli::try_parse_from(args).expect("parses");
+            let crate::cli::Command::Accounts(args) = cli.command else {
+                panic!("not accounts");
+            };
+            args.command
+        };
+        for (args, expected_yes) in [
+            (&["gleaner", "accounts", "remove", "3"][..], false),
+            (&["gleaner", "accounts", "remove", "3", "--yes"], true),
+            (&["gleaner", "accounts", "remove", "3", "-y"], true),
+        ] {
+            let AccountsCommand::Remove { id, yes } = parse(args) else {
+                panic!("not remove");
+            };
+            assert_eq!((id, yes), (3, expected_yes), "{args:?}");
+        }
+        for bad in [
+            &["gleaner", "accounts", "remove"][..],
+            &["gleaner", "accounts", "remove", "x"],
+        ] {
+            assert!(crate::cli::Cli::try_parse_from(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    /// Stores one triaged message with a draft and a write-back record for the account and
+    /// returns the message id.
+    fn fill_account(db: &Database, store: &MailStore, account_id: i64) -> i64 {
+        let batch = gleaner_mail::FetchBatch {
+            uid_validity: 1,
+            reset: false,
+            checkpoint: gleaner_mail::Checkpoint {
+                uid_validity: 1,
+                last_uid: 1,
+            },
+            messages: vec![gleaner_mail::FetchedMessage {
+                uid: 1,
+                size: 10,
+                seen: false,
+                received_at: Some("2026-11-26T10:00:00Z".to_owned()),
+                message: gleaner_mail::parse::ParsedMessage {
+                    subject: "Hello".to_owned(),
+                    from_addr: "boss@example.com".to_owned(),
+                    body_text: "body".to_owned(),
+                    ..Default::default()
+                },
+            }],
+            has_more: false,
+        };
+        store
+            .apply_batch(account_id, "INBOX", &batch)
+            .expect("apply");
+        let message_id = store.list_messages(account_id, 10).expect("list")[0].id;
+        db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO mail_triage (message_id, status, category, attempts, triaged_at)
+                 VALUES (?1, 'done', 'urgent', 1, '2026-11-27T10:00:00Z')",
+                [message_id],
+            )?;
+            conn.execute(
+                "INSERT INTO mail_drafts (message_id, subject, body, provider)
+                 VALUES (?1, 'Re: Hello', 'draft body', 'local')",
+                [message_id],
+            )?;
+            conn.execute(
+                "INSERT INTO mail_writeback
+                     (message_id, status, category, written_category, uid, uid_validity,
+                      applied_at)
+                 VALUES (?1, 'applied', 'urgent', 'urgent', 1, 1, '2026-11-27T10:00:00Z')",
+                [message_id],
+            )?;
+            Ok(())
+        })
+        .expect("rows");
+        WritebackStore::new(store)
+            .set_enabled(account_id, true)
+            .expect("writeback switch");
+        message_id
+    }
+
+    fn add_digest(db: &Database, day: &str, provider: &str, message_ids: &[i64]) {
+        db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO mail_digests (day, provider, overview, message_ids)
+                 VALUES (?1, ?2, 'AI summary', ?3)",
+                (day, provider, serde_json::to_string(message_ids).unwrap()),
+            )?;
+            Ok(())
+        })
+        .expect("digest");
+    }
+
+    fn count(db: &Database, table: &str) -> i64 {
+        db.with_conn(|conn| {
+            Ok(
+                conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
+                    row.get(0)
+                })?,
+            )
+        })
+        .expect("count")
+    }
+
+    #[test]
+    fn remove_deletes_the_account_its_data_and_its_secrets_but_not_other_accounts() {
+        let db = Database::open_in_memory().expect("db");
+        let store = MailStore::new(db.clone());
+        let policy = PolicyStore::new(db.clone());
+        let secrets = Secrets::in_memory();
+        let gone = add_account(&store, &secrets, setup_config(), "pw-gone").expect("add");
+        let mut other_config = setup_config();
+        other_config.name = "home".to_owned();
+        let kept = add_account(&store, &secrets, other_config, "pw-kept").expect("add");
+        let mut message_ids = Vec::new();
+        for account in [&gone, &kept] {
+            message_ids.push(fill_account(&db, &store, account.id));
+            allow_provider(&policy, account.id, "local", &["local"]).expect("rule");
+        }
+        let (gone_message, kept_message) = (message_ids[0], message_ids[1]);
+        // Yesterday's digest covers only the removed account, today's covers both, and an
+        // older one only the account that stays.
+        add_digest(&db, "2026-11-25", "local", &[gone_message]);
+        add_digest(&db, "2026-11-26", "local", &[kept_message, gone_message]);
+        add_digest(&db, "2026-11-24", "local", &[kept_message]);
+        secrets
+            .set(&keys::account_refresh_token(gone.id), "refresh-gone")
+            .expect("token");
+
+        let text = remove_with_secrets(&store, &secrets, &gone).expect("remove");
+
+        assert!(text.contains("1 stored message(s)"), "{text}");
+        assert!(text.contains("2 daily digest(s)"), "{text}");
+        assert!(text.contains("still there"), "{text}");
+        assert!(store.get_account(gone.id).unwrap().is_none());
+        assert_eq!(store.count_messages(gone.id).unwrap(), 0);
+        assert!(policy.list_rules(Some(gone.id)).unwrap().is_empty());
+        assert!(!WritebackStore::new(&store).is_enabled(gone.id).unwrap());
+        assert_eq!(secrets.get(&keys::account_password(gone.id)).unwrap(), None);
+        assert_eq!(
+            secrets.get(&keys::account_refresh_token(gone.id)).unwrap(),
+            None
+        );
+
+        // Everything that hung off the removed account's message went with it; the other
+        // account is intact, secrets included.
+        for table in [
+            "mail_accounts",
+            "mail_messages",
+            "mail_triage",
+            "mail_drafts",
+            "mail_writeback",
+            "mail_writeback_accounts",
+            "mail_policy_rules",
+        ] {
+            assert_eq!(count(&db, table), 1, "{table}");
+        }
+        assert_eq!(
+            secrets.get(&keys::account_password(kept.id)).unwrap(),
+            Some("pw-kept".to_owned())
+        );
+
+        // Both digests that included the removed account's mail are gone, including the one
+        // it shared with the other account; the digest of the other account alone stays.
+        let days: Vec<String> = db
+            .with_conn(|conn| {
+                let mut stmt = conn.prepare("SELECT day FROM mail_digests ORDER BY day")?;
+                let mut days = Vec::new();
+                for day in stmt.query_map([], |row| row.get::<_, String>(0))? {
+                    days.push(day?);
+                }
+                Ok(days)
+            })
+            .expect("days");
+        assert_eq!(days, ["2026-11-24"]);
+    }
+
+    #[test]
+    fn a_keyring_failure_keeps_the_account_and_the_command_can_be_repeated() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct Flaky(Secrets, AtomicBool);
+        impl gleaner_core::secrets::SecretBackend for Flaky {
+            fn set(&self, key: &str, value: &str) -> gleaner_core::Result<()> {
+                self.0.set(key, value)
+            }
+            fn get(&self, key: &str) -> gleaner_core::Result<Option<String>> {
+                self.0.get(key)
+            }
+            fn delete(&self, key: &str) -> gleaner_core::Result<()> {
+                if self.1.load(Ordering::SeqCst) {
+                    return Err(gleaner_core::Error::Secrets("keyring is locked".to_owned()));
+                }
+                self.0.delete(key)
+            }
+        }
+
+        let db = Database::open_in_memory().expect("db");
+        let store = MailStore::new(db);
+        let backend = Arc::new(Flaky(Secrets::in_memory(), AtomicBool::new(false)));
+        let secrets = Secrets::with_backend(backend.clone());
+        let account = add_account(&store, &secrets, setup_config(), "pw").expect("add");
+
+        backend.1.store(true, Ordering::SeqCst);
+        let err = remove_with_secrets(&store, &secrets, &account).expect_err("locked");
+        assert!(err.to_string().contains("run the command again"), "{err}");
+        assert!(store.get_account(account.id).unwrap().is_some());
+        assert!(
+            secrets
+                .get(&keys::account_password(account.id))
+                .unwrap()
+                .is_some()
+        );
+
+        backend.1.store(false, Ordering::SeqCst);
+        remove_with_secrets(&store, &secrets, &account).expect("second try");
+        assert!(store.get_account(account.id).unwrap().is_none());
+        assert_eq!(
+            secrets.get(&keys::account_password(account.id)).unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn remove_does_not_fail_when_the_keyring_has_no_entry() {
+        let db = Database::open_in_memory().expect("db");
+        let store = MailStore::new(db);
+        // An account whose password was never stored (or was deleted by hand).
+        let account = store.insert_account(&setup_config()).expect("account");
+        let secrets = Secrets::in_memory();
+
+        remove_with_secrets(&store, &secrets, &account).expect("remove");
+
+        assert!(store.get_account(account.id).unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn the_remove_command_rejects_an_unknown_account() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let paths = AppPaths::from_dirs(dir.path().join("config"), dir.path().join("data"));
+        let err = run(
+            &paths,
+            AccountsArgs {
+                command: AccountsCommand::Remove { id: 999, yes: true },
+            },
+        )
+        .await
+        .expect_err("unknown account");
+        assert!(err.to_string().contains("accounts list"), "{err}");
     }
 
     #[test]
