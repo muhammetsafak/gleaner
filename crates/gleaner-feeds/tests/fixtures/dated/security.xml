@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <title>Security Notes</title>
+  <id>urn:security-notes</id>
+  <updated>2026-11-25T09:00:00Z</updated>
+  <link rel="alternate" href="https://security.example/"/>
+  <entry>
+    <title>Critical OpenSSL advisory</title>
+    <id>urn:security-notes:1</id>
+    <link rel="alternate" href="posts/1"/>
+    <updated>2027-01-01T00:00:00Z</updated>
+    <author><name>Grace</name></author>
+    <summary>A remote code execution bug affects all supported branches.</summary>
+  </entry>
+  <entry>
+    <title>Patch Tuesday &amp; friends</title>
+    <id>urn:security-notes:2</id>
+    <link rel="alternate" href="posts/2"/>
+    <updated>2026-11-24T09:00:00Z</updated>
+    <content type="html">&lt;p&gt;Monthly roundup of vendor fixes.&lt;/p&gt;</content>
+  </entry>
+</feed>

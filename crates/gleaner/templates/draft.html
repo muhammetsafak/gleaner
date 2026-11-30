@@ -1,0 +1,72 @@
+{% extends "base.html" %}
+
+{% block title %}{% if draft.is_some() %}Yanıt taslağı{% else %}Taslak üretilemedi{% endif %}{% endblock %}
+
+{% block content %}
+<p><a href="/today">&larr; Bugün</a></p>
+
+{% if let Some(notice) = notice %}
+{% match notice.kind %}
+{% when NoticeKind::Success %}
+<p class="notice notice-success" role="status">{{ notice.text }}</p>
+{% when NoticeKind::Error %}
+<p class="notice notice-error" role="alert">{{ notice.text }}</p>
+{% endmatch %}
+{% endif %}
+
+{% if let Some(draft) = draft %}
+<article aria-labelledby="draft-heading">
+  <h1 id="draft-heading">Yanıt taslağı</h1>
+  <dl class="facts mail-headers">
+    <div><dt>Alıcı</dt><dd>{% if draft.to.is_empty() %}<span class="muted">Bilinmiyor</span>{% else %}{{ draft.to }}{% endif %}</dd></div>
+    <div><dt>Yanıtlanan mail</dt><dd>{% if draft.mail_viewable %}<a href="/mail/{{ draft.mail_id }}">{% if draft.mail_subject.trim().is_empty() %}(konu yok){% else %}{{ draft.mail_subject }}{% endif %}</a>{% else %}<span class="muted">Mail artık gösterilmiyor (AI izin kuralı)</span>{% endif %}</dd></div>
+    {% if !draft.account.is_empty() %}<div><dt>Hesap</dt><dd>{{ draft.account }}</dd></div>{% endif %}
+    <div><dt>Taslağı yazan</dt><dd>{{ draft.provider }} · {{ draft.created }}</dd></div>
+    <div><dt>Durum</dt><dd>{% if draft.saved %}Taslaklar klasörüne kaydedildi{% if let Some(at) = draft.saved_at %} · {{ at }}{% endif %}{% else %}Yalnız Gleaner'da, henüz posta kutusunda değil{% endif %}</dd></div>
+  </dl>
+
+  <p class="hint">Bu metin AI çıktısıdır ve mailin içeriğinden etkilenmiş olabilir; kullanmadan önce oku. Gleaner mail göndermez: taslağı Taslaklar klasörüne kaydeder, göndermek ya da göndermemek sana kalır.</p>
+
+  {% if draft.saved %}
+  <section aria-labelledby="draft-saved-heading" class="stack draft-frozen">
+    <h2 id="draft-saved-heading">Kaydedilen taslak</h2>
+    <p class="muted">Posta kutusundaki kopya değişmez, bu yüzden taslak burada artık düzenlenemez. Değiştirmek için taslağı kendi mail istemcinde aç.</p>
+    <div class="field">
+      <h3>Konu</h3>
+      <p class="summary">{{ draft.subject }}</p>
+    </div>
+    <div class="field">
+      <h3 id="draft-saved-body">Mail metni</h3>
+      <div class="mail-body" role="region" aria-labelledby="draft-saved-body" tabindex="0">{{ draft.body }}</div>
+    </div>
+  </section>
+  {% else %}
+  <form method="post" action="/drafts/{{ draft.id }}" class="stack draft-form" aria-labelledby="draft-heading">
+    <input type="hidden" name="csrf_token" value="{{ csrf }}">
+    <div class="field">
+      <label for="draft-subject">Konu</label>
+      <input id="draft-subject" name="subject" type="text" required maxlength="{{ max_subject }}" autocomplete="off" value="{{ draft.subject }}">
+    </div>
+    <div class="field">
+      <label for="draft-body">Mail metni</label>
+      <textarea id="draft-body" name="body" rows="16" required maxlength="{{ max_body }}" aria-describedby="draft-body-hint">{{ draft.body }}</textarea>
+      <p id="draft-body-hint" class="hint">Köşeli parantezli yerler [böyle] senin karar vermen ya da doldurman gereken yerlerdir. Düz metindir; en çok {{ max_body }} karakter.</p>
+    </div>
+    <div class="actions-row draft-actions">
+      <button type="submit" class="btn">Değişiklikleri kaydet</button>
+      <button type="submit" class="btn btn-primary" formaction="/drafts/{{ draft.id }}/save">Taslaklara kaydet</button>
+    </div>
+    <p class="hint">"Taslaklara kaydet" yukarıdaki metni hesabın Taslaklar klasörüne yazar ve taslağı dondurur; ikinci kez kaydedilemez ve sonradan burada değiştirilemez. Mail gönderilmez.</p>
+  </form>
+  {% endif %}
+
+  <form method="post" action="/drafts/{{ draft.id }}/delete" class="draft-delete" hx-boost="true" hx-confirm="Bu taslak Gleaner'dan silinsin mi?{% if draft.saved %} Taslaklar klasöründeki kopya silinmez.{% endif %}">
+    <input type="hidden" name="csrf_token" value="{{ csrf }}">
+    <button type="submit" class="btn btn-danger btn-small">Taslağı Gleaner'dan sil</button>
+  </form>
+</article>
+{% else %}
+<h1>Taslak üretilemedi</h1>
+<p>Hiçbir şey kaydedilmedi ve gönderilmedi. Bugün sayfasından tekrar deneyebilirsin.</p>
+{% endif %}
+{% endblock %}

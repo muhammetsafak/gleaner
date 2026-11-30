@@ -1,0 +1,100 @@
+{% extends "base.html" %}
+
+{% block title %}Bugün{% endblock %}
+
+{% block content %}
+<div class="section-head">
+  <h1>Bugün</h1>
+  <p class="muted">Son {{ window_hours }} saatte ayıklanan mailler</p>
+</div>
+
+{% if data.failing_accounts > 0 %}
+<p class="notice notice-error" role="status">{{ data.failing_accounts }} hesap son eşitlemede hata verdi, yeni mail gelmiyor olabilir. <a href="/accounts">Hesaplar</a> sayfasında ayrıntı var.</p>
+{% endif %}
+
+{% if data.status == MailStatus::NoAccounts %}
+<div class="empty" role="status">
+  <h2>Henüz bağlı bir mail hesabı yok.</h2>
+  <p>Mail hesabını terminalden ekle: <code>gleaner accounts add</code>. Parola terminalden istenir ve işletim sistemi anahtarlığına yazılır. Sonra <a href="/accounts">Hesaplar</a> sayfasında hangi AI'ın hangi maili görebileceğini belirle; kural yoksa hiçbir mail AI'ya gönderilmez.</p>
+</div>
+{% else if data.status == MailStatus::Quiet %}
+<div class="empty" role="status">
+  <h2>Son {{ window_hours }} saatte gösterilecek mail yok.</h2>
+  <p>Yeni mail gelmedi ya da henüz eşitlenmedi. Bağlantı sorunu varsa <a href="/accounts">Hesaplar</a> sayfasında görünür.</p>
+</div>
+{% else %}
+
+<p class="muted summary-line">{{ data.totals.urgent }} acil · {{ data.totals.today }} bugün yapılacak · {{ data.totals.info }} bilgi{% if data.totals.noise > 0 %} · {{ data.totals.noise }} önemsiz{% endif %}{% if data.totals.blocked > 0 %} · {{ data.totals.blocked }} mail AI'ya gönderilmedi (kural){% endif %}{% if data.totals.waiting > 0 %} · {{ data.totals.waiting }} mail ayıklanmayı bekliyor{% endif %}</p>
+
+{% if data.truncated %}
+<p class="notice notice-error" role="status">Son {{ window_hours }} saatte çok mail ayıklandı; en önemli ilk {{ data.max_rows }} tanesi okundu, kalanı (önce önemsizler) bu sayfada görünmüyor.</p>
+{% endif %}
+
+{% if let Some(digest) = data.digest %}
+<section class="digest" aria-labelledby="digest-heading">
+  <h2 id="digest-heading">Günlük özet</h2>
+  <p class="meta"><time datetime="{{ digest.day }}">{{ digest.day }}</time>{% if !digest.is_today %} · bugün için özet henüz üretilmedi, son üretilen gösteriliyor{% endif %}</p>
+  {% for section in digest.sections %}
+  <div class="card digest-section">
+    {% if digest.sections.len() > 1 %}<h3>{{ section.provider }}</h3>{% endif %}
+    <p class="summary">{{ section.overview }}</p>
+  </div>
+  {% endfor %}
+</section>
+{% endif %}
+
+{% for account in data.accounts %}
+<section class="account-mail" id="account-{{ account.id }}" aria-labelledby="account-heading-{{ account.id }}">
+  <h2 id="account-heading-{{ account.id }}">{{ account.name }} <span class="count">{{ account.email }}</span></h2>
+  {% if account.sync_error %}
+  <p class="notice notice-error" role="status">Bu hesap son eşitlemede hata verdi. <a href="/accounts#account-{{ account.id }}">Ayrıntı</a></p>
+  {% endif %}
+
+  {% for group in account.groups %}
+  <section class="priority-group" aria-labelledby="group-{{ account.id }}-{{ group.key }}">
+    <h3 id="group-{{ account.id }}-{{ group.key }}" class="prio-heading prio-heading-{{ group.key }}">{{ group.label }} <span class="count">{{ group.items.len() }}</span></h3>
+    <ol class="items">
+      {% for item in group.items %}
+      <li>
+        {% include "mail_item.html" %}
+        <div class="draft-row">
+          {% for draft in item.drafts %}
+          <a class="btn btn-small" href="/drafts/{{ draft.id }}">{% if draft.saved %}Kaydedilen taslağı aç{% else %}Taslağı düzenle{% endif %}<span class="visually-hidden"> ({{ draft.updated }}): {{ item.subject }}</span></a>
+          {% endfor %}
+          <form method="post" action="/mail/{{ item.id }}/draft">
+            <input type="hidden" name="csrf_token" value="{{ csrf }}">
+            <button type="submit" class="btn btn-small">{% if item.drafts.is_empty() %}Taslak üret{% else %}Yeni taslak üret{% endif %}<span class="visually-hidden">: {{ item.subject }}</span></button>
+          </form>
+        </div>
+      </li>
+      {% endfor %}
+    </ol>
+  </section>
+  {% endfor %}
+
+  {% if account.noise > 0 %}
+  <p class="muted">{{ account.noise }} mail önemsiz bulundu ve listelenmedi.</p>
+  {% endif %}
+  {% if account.waiting > 0 %}
+  <p class="muted">{{ account.waiting }} mail ayıklanmayı bekliyor. Bir sonraki çevrimde işlenir; olmuyorsa <code>mail_classify</code> görevine bir AI provider'ı atandığından ve hesabın izin kuralı olduğundan emin ol.</p>
+  {% endif %}
+
+  {% if !account.blocked.is_empty() %}
+  <section class="blocked" aria-labelledby="blocked-{{ account.id }}">
+    <h3 id="blocked-{{ account.id }}" class="prio-heading">AI'ya gönderilmedi (kural) <span class="count">{{ account.blocked.len() + account.blocked_more }}</span></h3>
+    <p class="hint">Bu maillerin içeriği hiçbir AI'a gönderilmedi ve burada gösterilmez; yalnız gönderen ve konu görünür. Kuralları <a href="/accounts#account-{{ account.id }}">Hesaplar</a> sayfasında düzenleyebilirsin.</p>
+    <ul class="blocked-list">
+      {% for mail in account.blocked %}
+      <li>
+        <span class="blocked-subject">{{ mail.subject }}</span>
+        <span class="meta">{{ mail.from }}{% if !mail.received.is_empty() %} · {{ mail.received }}{% endif %}</span>
+      </li>
+      {% endfor %}
+    </ul>
+    {% if account.blocked_more > 0 %}<p class="muted">Ve {{ account.blocked_more }} mail daha.</p>{% endif %}
+  </section>
+  {% endif %}
+</section>
+{% endfor %}
+{% endif %}
+{% endblock %}

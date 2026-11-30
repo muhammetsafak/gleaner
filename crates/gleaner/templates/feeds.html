@@ -1,0 +1,88 @@
+{% extends "base.html" %}
+
+{% block title %}Akışlar{% endblock %}
+
+{% block content %}
+<h1>Akışlar</h1>
+
+{% if let Some(notice) = notice %}
+{% match notice.kind %}
+{% when NoticeKind::Success %}
+<p class="notice notice-success" role="status">{{ notice.text }}</p>
+{% when NoticeKind::Error %}
+<p class="notice notice-error" role="alert">{{ notice.text }}</p>
+{% endmatch %}
+{% endif %}
+
+<div class="forms">
+  <section class="card" aria-labelledby="add-heading">
+    <h2 id="add-heading">Akış ekle</h2>
+    <form method="post" action="/feeds" class="stack">
+      <input type="hidden" name="csrf_token" value="{{ csrf }}">
+      <div class="field">
+        <label for="feed-url">Akış adresi</label>
+        <input id="feed-url" name="url" type="url" required inputmode="url" autocomplete="off" placeholder="https://example.com/feed.xml" value="{{ typed_url }}">
+      </div>
+      <button type="submit" class="btn btn-primary">Ekle</button>
+    </form>
+  </section>
+
+  <section class="card" aria-labelledby="opml-heading">
+    <h2 id="opml-heading">OPML içe aktar</h2>
+    <form method="post" action="/feeds/opml?csrf_token={{ csrf }}" enctype="multipart/form-data" class="stack">
+      <div class="field">
+        <label for="opml-file">OPML dosyası</label>
+        <input id="opml-file" name="opml" type="file" required accept=".opml,.xml,text/xml,application/xml,text/x-opml">
+        <p class="hint">Mevcut takip listeni başka bir okuyucudan dışa aktarıp buraya yükleyebilirsin. Zaten ekli akışlar tekrar eklenmez.</p>
+      </div>
+      <button type="submit" class="btn">Yükle</button>
+    </form>
+  </section>
+</div>
+
+<section aria-labelledby="list-heading" class="feed-list">
+  <h2 id="list-heading">Takip edilenler <span class="count">{{ feeds.len() }}</span></h2>
+  {% if feeds.is_empty() %}
+  <div class="empty" role="status">
+    <p>Henüz akış yok. Yukarıdan bir adres ekle ya da OPML dosyası yükle.</p>
+  </div>
+  {% else %}
+  <div class="table-scroll" role="region" aria-label="Akış listesi" tabindex="0">
+    <table>
+      <thead>
+        <tr>
+          <th scope="col">Akış</th>
+          <th scope="col">Haber</th>
+          <th scope="col">Durum</th>
+          <th scope="col"><span class="visually-hidden">İşlem</span></th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for feed in feeds %}
+        <tr>
+          <th scope="row" class="feed-name">
+            <span class="feed-title">{{ feed.name }}</span>
+            <span class="feed-url">{{ feed.url }}</span>
+          </th>
+          <td class="num">{{ feed.items }}</td>
+          <td>
+            {% match feed.status %}
+            {% when FeedStatus::Ok %}<span class="status status-ok">{{ feed.status_text }}</span>
+            {% when FeedStatus::Failing %}<span class="status status-bad">{{ feed.status_text }}</span>
+            {% when FeedStatus::Waiting %}<span class="status status-wait">{{ feed.status_text }}</span>
+            {% endmatch %}
+          </td>
+          <td class="actions">
+            <form method="post" action="/feeds/{{ feed.id }}/delete" hx-boost="true" hx-confirm="Bu akış ve haberleri silinsin mi? Verdiğin geri bildirimler korunur.">
+              <input type="hidden" name="csrf_token" value="{{ csrf }}">
+              <button type="submit" class="btn btn-danger btn-small">Kaldır<span class="visually-hidden">: {{ feed.name }}</span></button>
+            </form>
+          </td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% endif %}
+</section>
+{% endblock %}

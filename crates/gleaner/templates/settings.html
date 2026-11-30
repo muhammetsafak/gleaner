@@ -1,0 +1,64 @@
+{% extends "base.html" %}
+
+{% block title %}Ayarlar{% endblock %}
+
+{% block content %}
+<h1>Ayarlar</h1>
+
+{% if saved %}
+<p class="notice notice-success" role="status">İlgi profili kaydedildi. Bir sonraki puanlamadan itibaren kullanılır.</p>
+{% endif %}
+{% if let Some(message) = error %}
+<p class="notice notice-error" role="alert">{{ message }}</p>
+{% endif %}
+
+<section class="card" aria-labelledby="profile-heading">
+  <h2 id="profile-heading">İlgi profili</h2>
+  <form method="post" action="/settings" class="stack">
+    <input type="hidden" name="csrf_token" value="{{ csrf }}">
+    <div class="field">
+      <label for="profile">Neleri önemsiyorsun?</label>
+      <textarea id="profile" name="profile" rows="8" maxlength="{{ max_profile_chars }}" aria-describedby="profile-hint">{{ profile }}</textarea>
+      <p id="profile-hint" class="hint">Serbest metin. Örnek: "Dağıtık sistemler, Rust, güvenlik açıkları; ünlü haberleri ve spor ilgimi çekmiyor." En fazla {{ max_profile_chars }} karakter. Haberler bu metne göre puanlanır.</p>
+    </div>
+    <button type="submit" class="btn btn-primary">Kaydet</button>
+  </form>
+</section>
+
+<section aria-labelledby="feedback-heading" class="feedback-lists">
+  <h2 id="feedback-heading">Son geri bildirimler</h2>
+  <p class="muted">Brifingte 👍 ya da 👎 verdiğin haberler, puanlamaya örnek olarak eklenir.</p>
+  <div class="two-col">
+    <div class="card">
+      <h3>Faydalı bulduklarım</h3>
+      {% if liked.is_empty() %}
+      <p class="muted">Henüz yok.</p>
+      {% else %}
+      <ul class="plain">
+        {% for title in liked %}<li>{{ title }}</li>{% endfor %}
+      </ul>
+      {% endif %}
+    </div>
+    <div class="card">
+      <h3>Alakasız bulduklarım</h3>
+      {% if disliked.is_empty() %}
+      <p class="muted">Henüz yok.</p>
+      {% else %}
+      <ul class="plain">
+        {% for title in disliked %}<li>{{ title }}</li>{% endfor %}
+      </ul>
+      {% endif %}
+    </div>
+  </div>
+</section>
+
+<section aria-labelledby="config-heading">
+  <h2 id="config-heading">Geçerli yapılandırma</h2>
+  <p class="muted">Bu değerler yapılandırma dosyasından gelir (<code>gleaner config path</code> yerini gösterir); burada değiştirilmez.</p>
+  <dl class="facts">
+    <div><dt>Yenileme aralığı</dt><dd>{{ refresh_interval_minutes }} dakika</dd></div>
+    <div><dt>Brifing eşiği</dt><dd>{{ score_threshold }} / 100</dd></div>
+    <div><dt>En fazla haber</dt><dd>{{ max_brief_items }}</dd></div>
+  </dl>
+</section>
+{% endblock %}

@@ -1,0 +1,82 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/gleaner-core",
+    "crates/gleaner-ai",
+    "crates/gleaner-feeds",
+    "crates/gleaner-mail",
+    "crates/gleaner",
+]
+exclude = ["tools/o365-probe"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.98"
+publish = false
+
+# Every dependency of the whole plan is declared here so Cargo.lock settles in phase 01.
+[workspace.dependencies]
+# internal
+gleaner-core = { path = "crates/gleaner-core" }
+gleaner-ai = { path = "crates/gleaner-ai" }
+gleaner-feeds = { path = "crates/gleaner-feeds" }
+gleaner-mail = { path = "crates/gleaner-mail" }
+
+# runtime / async
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync", "signal", "process", "net", "io-util", "fs"] }
+tokio-util = "0.7"
+futures = "0.3"
+async-trait = "0.1"
+
+# web
+axum = { version = "0.8", features = ["form", "multipart"] }
+askama = "0.16"
+tower = { version = "0.5", features = ["util"] }
+tower-http = { version = "0.7", features = ["set-header", "trace"] }
+
+# http client / tls
+reqwest = { version = "0.13", features = ["json", "gzip"] }
+rustls = "0.23"
+tokio-rustls = "0.26"
+rustls-platform-verifier = "0.7"
+
+# serialization / config
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "1"
+jsonschema = "0.63"
+
+# cli / logging / errors
+clap = { version = "4", features = ["derive"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+thiserror = "2"
+anyhow = "1"
+
+# storage / platform
+rusqlite = { version = "0.40", features = ["bundled"] }
+refinery = { version = "0.10", features = ["rusqlite-bundled"] }
+keyring = "4"
+directories = "6"
+
+# mail / feeds / content
+async-imap = { version = "0.12", default-features = false, features = ["runtime-tokio"] }
+mail-parser = "1"
+mail-builder = "2"
+feed-rs = "3"
+opml = "1"
+oauth2 = "5"
+ammonia = "4"
+html2text = "0.17"
+
+# small utilities
+chrono = { version = "0.4", default-features = false, features = ["clock", "serde", "std"] }
+url = "2"
+sha2 = "0.10"
+rand = "0.10"
+base64 = "0.22"
+
+# test
+wiremock = "0.6"
+tempfile = "3"

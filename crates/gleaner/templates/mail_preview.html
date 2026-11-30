@@ -1,0 +1,38 @@
+{% extends "base.html" %}
+
+{% block title %}{{ subject }}{% endblock %}
+
+{% block content %}
+<p><a href="/today">&larr; Bugün</a></p>
+<article aria-labelledby="mail-subject">
+  <h1 id="mail-subject">{{ subject }}</h1>
+  <dl class="facts mail-headers">
+    <div><dt>Gönderen</dt><dd>{{ from }}</dd></div>
+    {% if !to.is_empty() %}<div><dt>Alıcı</dt><dd>{{ to }}</dd></div>{% endif %}
+    {% if !cc.is_empty() %}<div><dt>Bilgi</dt><dd>{{ cc }}</dd></div>{% endif %}
+    {% if !date.is_empty() %}<div><dt>Tarih</dt><dd>{{ date }}</dd></div>{% endif %}
+    <div><dt>Hesap</dt><dd>{{ account }} · {{ folder }}</dd></div>
+  </dl>
+
+  {% if let Some(triage) = triage %}
+  <section class="card triage-card" aria-labelledby="triage-heading">
+    <h2 id="triage-heading">AI değerlendirmesi <span class="prio prio-{{ triage.category_key }}">{{ triage.category_label }}</span></h2>
+    {% if !triage.summary.is_empty() %}<p class="summary">{{ triage.summary }}</p>{% endif %}
+    {% if let Some(action) = triage.action %}<p class="mail-action"><strong>Beklenen işlem:</strong> {{ action }}</p>{% endif %}
+    {% if let Some(deadline) = triage.deadline %}<p class="mail-action"><strong>Son tarih:</strong> <time datetime="{{ deadline }}">{{ deadline }}</time></p>{% endif %}
+    {% if !triage.reason.is_empty() %}<p class="reason"><strong>Neden bu öncelik:</strong> {{ triage.reason }}</p>{% endif %}
+    {% if !triage.providers.is_empty() %}<p class="hint">Ayıklayan: {{ triage.providers }}. Bu metin AI çıktısıdır; hiçbir işlem tetiklemez.</p>{% endif %}
+  </section>
+  {% endif %}
+
+  <section aria-labelledby="body-heading">
+    <h2 id="body-heading">Mail metni</h2>
+    {% if body.trim().is_empty() %}
+    <p class="muted">Bu mailin gösterilecek metni yok.</p>
+    {% else %}
+    <div class="mail-body" role="region" aria-label="Mail metni" tabindex="0">{{ body }}</div>
+    {% endif %}
+    <p class="hint">Önizleme düz metindir: HTML biçimi, betikler ve uzak görseller gösterilmez, hiçbir şey yüklenmez.{% if truncated %} Mail uzun olduğu için metnin yalnız ilk bölümü saklandı.{% endif %}</p>
+  </section>
+</article>
+{% endblock %}

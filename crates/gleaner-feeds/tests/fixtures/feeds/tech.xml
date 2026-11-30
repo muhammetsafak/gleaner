@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:dc="http://purl.org/dc/elements/1.1/">
+  <channel>
+    <title>Tech Weekly</title>
+    <link>https://tech.example/</link>
+    <description>Weekly technology news</description>
+    <item>
+      <title>Rust 2.0 released</title>
+      <link>https://tech.example/rust-2</link>
+      <guid isPermaLink="false">tech-1</guid>
+      <dc:creator>Ada</dc:creator>
+      <description><![CDATA[<p>The new edition ships with <b>faster</b> builds and a smaller standard library.</p>]]></description>
+    </item>
+    <item>
+      <title>Alert</title>
+      <link>javascript:alert(1)</link>
+      <guid isPermaLink="false">tech-2</guid>
+      <description><![CDATA[<script>alert('xss')</script><img src="x" onerror="alert(1)">Hello reader]]></description>
+    </item>
+    <item>
+      <title>SQLite adds vector search</title>
+      <link>https://tech.example/sqlite-vectors</link>
+      <guid isPermaLink="false">tech-3</guid>
+      <description>A built-in extension for nearest neighbour queries.</description>
+    </item>
+  </channel>
+</rss>
